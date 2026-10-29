@@ -705,6 +705,15 @@ const FSTAB: &str = "etc/fstab";
 /// caller's to provide.
 pub const DEFER_VAR_XATTR: &str = "user.bootc.defer-var";
 
+/// Set by `bootc install --initialize-var-mounts` on the stateroot's var
+/// when a filesystem is mounted on /var itself: bootc filled (or left
+/// alone) that filesystem, which is /var at boot.
+pub const VAR_MOUNTS_XATTR: &str = "user.bootc.var-mounts";
+
+/// The attributes by which setup-root leaves a /var that the fstab mounts
+/// to systemd.
+const VAR_XATTRS: [&str; 2] = [DEFER_VAR_XATTR, VAR_MOUNTS_XATTR];
+
 /// Where the kernel exposes the EFI variables.
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
 /// Set by systemd-stub when it boots a UKI.
@@ -732,9 +741,10 @@ fn boot_artifact_pins_root(efivars: &Path, cmdline: &Cmdline, strict_digest: boo
         && (cmdline.value_of(ABOOT_SLOT_KARG).is_some() || efivars.join(STUB_INFO_EFIVAR).exists())
 }
 
-/// Whether `bootc install --defer-var` marked the stateroot var that the
-/// deployment `state` directory's var symlink points to. Errors count as no.
-fn var_deferred(state: impl AsFd) -> bool {
+/// Whether the stateroot var that the deployment `state` directory's var
+/// symlink points to has one of [`VAR_XATTRS`], set at installation when
+/// the caller or bootc provides /var. Errors count as no.
+fn var_marked(state: impl AsFd) -> bool {
     let var = match openat(
         &state,
         "var",
@@ -743,20 +753,22 @@ fn var_deferred(state: impl AsFd) -> bool {
     ) {
         Ok(var) => var,
         Err(e) => {
-            eprintln!("warning: opening the state's var: {e}; assuming /var was not deferred");
+            eprintln!("warning: opening the state's var: {e}; assuming it isn't marked");
             return false;
         }
     };
-    match rustix::fs::fgetxattr_query(&var, DEFER_VAR_XATTR) {
-        Ok(_) => true,
-        Err(Errno::NODATA | Errno::NOTSUP) => false,
-        Err(e) => {
-            eprintln!(
-                "warning: reading {DEFER_VAR_XATTR} of the state's var: {e}; assuming /var was not deferred"
-            );
-            false
-        }
-    }
+    VAR_XATTRS
+        .iter()
+        .any(|name| match rustix::fs::fgetxattr_query(&var, *name) {
+            Ok(_) => true,
+            Err(Errno::NODATA | Errno::NOTSUP) => false,
+            Err(e) => {
+                eprintln!(
+                    "warning: reading {name} of the state's var: {e}; assuming it isn't there"
+                );
+                false
+            }
+        })
 }
 
 /// Open `path` below `root` read-only, with symlinks (also absolute ones)
@@ -818,7 +830,9 @@ fn fstab_mounts_var(root: impl AsFd) -> bool {
 /// The `[var]` configuration to mount /var with. Without a `mount` or
 /// `transient` setting, /var is left to the fstab of `root` (the root as it
 /// will be after switch-root, with /etc mounted) when it mounts /var and
-/// `bootc install --defer-var` marked the deployment `state` directory's var,
+/// installation marked the deployment `state` directory's var as provided
+/// (by the caller with `--defer-var`, or by bootc on a /var filesystem with
+/// `--initialize-var-mounts`),
 /// except when the boot artifact pins the root (`pinned`, see
 /// [`boot_artifact_pins_root`]), where only the configuration counts. The
 /// state and the fstab are only read when the checks before them passed.
@@ -826,11 +840,11 @@ fn var_config(var: MountConfig, pinned: bool, state: impl AsFd, root: impl AsFd)
     if var.mount.is_some() || var.transient || pinned {
         return var;
     }
-    if !var_deferred(state) || !fstab_mounts_var(root) {
+    if !var_marked(state) || !fstab_mounts_var(root) {
         return var;
     }
     eprintln!(
-        "/var was deferred at installation and /etc/fstab mounts it: not bind-mounting the deployment state's var"
+        "/var was provided at installation and /etc/fstab mounts it: not bind-mounting the deployment state's var"
     );
     MountConfig {
         mount: Some(MountType::None),
@@ -1139,28 +1153,31 @@ mod tests {
     }
 
     #[test]
-    fn test_var_deferred() -> Result<()> {
+    fn test_var_marked() -> Result<()> {
         use cap_std_ext::cap_tempfile::TempDir;
         use cap_std_ext::dirext::CapStdExtDirExt;
         // A deployment state directory's var is a relative symlink to the
         // stateroot's, as write_composefs_state() makes it
-        let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
-        td.create_dir_all("state/os/default/var")?;
-        td.create_dir_all("state/deploy/abc")?;
-        td.symlink("../../os/default/var", "state/deploy/abc/var")?;
-        let state = td.open_dir("state/deploy/abc")?;
-        assert!(!var_deferred(&state));
-        td.setxattr("state/os/default/var", DEFER_VAR_XATTR, b"")?;
-        assert!(var_deferred(&state));
-        // Any other attribute doesn't count
-        td.create_dir_all("state/deploy/def")?;
-        td.create_dir_all("state/os/other/var")?;
-        td.setxattr("state/os/other/var", "user.bootc.other", b"")?;
-        td.symlink("../../os/other/var", "state/deploy/def/var")?;
-        assert!(!var_deferred(td.open_dir("state/deploy/def")?));
-        // Nor does a missing var
-        td.create_dir_all("state/deploy/ghi")?;
-        assert!(!var_deferred(td.open_dir("state/deploy/ghi")?));
+        for (xattrs, expected) in [
+            (&[][..], false),
+            (&[DEFER_VAR_XATTR][..], true),
+            (&[VAR_MOUNTS_XATTR][..], true),
+            (&[DEFER_VAR_XATTR, VAR_MOUNTS_XATTR][..], true),
+            (&["user.bootc.other"][..], false),
+        ] {
+            let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
+            td.create_dir_all("state/os/default/var")?;
+            td.create_dir_all("state/deploy/abc")?;
+            td.symlink("../../os/default/var", "state/deploy/abc/var")?;
+            for name in xattrs {
+                td.setxattr("state/os/default/var", name, b"")?;
+            }
+            let state = td.open_dir("state/deploy/abc")?;
+            assert_eq!(var_marked(&state), expected, "{xattrs:?}");
+            // A missing var doesn't count
+            td.create_dir_all("state/deploy/def")?;
+            assert!(!var_marked(td.open_dir("state/deploy/def")?));
+        }
         Ok(())
     }
 
@@ -1215,30 +1232,34 @@ mod tests {
         use cap_std_ext::dirext::CapStdExtDirExt;
         const VAR_FSTAB: &str = "UUID=v /var ext4 defaults 0 0\n";
         const NO_MOUNT: Option<MountType> = Some(MountType::None);
-        // ([var] mount, transient, pinned, deferred, fstab mounts /var, expected mount)
+        const DEFERRED: Option<&str> = Some(DEFER_VAR_XATTR);
+        const VAR_MOUNTS: Option<&str> = Some(VAR_MOUNTS_XATTR);
+        // ([var] mount, transient, pinned, xattr, fstab mounts /var, expected mount)
         let cases = [
-            // Deferred, and the fstab mounts /var: leave it to the fstab
-            (None, false, false, true, true, NO_MOUNT),
+            // Marked, and the fstab mounts /var: leave it to the fstab
+            (None, false, false, DEFERRED, true, NO_MOUNT),
+            (None, false, false, VAR_MOUNTS, true, NO_MOUNT),
             // Otherwise keep the bind mount
-            (None, false, false, true, false, None),
-            (None, false, false, false, true, None),
-            (None, false, false, false, false, None),
+            (None, false, false, DEFERRED, false, None),
+            (None, false, false, None, true, None),
+            (None, false, false, None, false, None),
             // When the boot artifact pins the root, only the configuration counts
-            (None, false, true, true, true, None),
-            (NO_MOUNT, false, true, false, false, NO_MOUNT),
+            (None, false, true, DEFERRED, true, None),
+            (None, false, true, VAR_MOUNTS, true, None),
+            (NO_MOUNT, false, true, None, false, NO_MOUNT),
             // An explicit setting wins, whatever the rest
-            (Some(Bind), false, false, true, true, Some(Bind)),
-            (Some(Overlay), false, false, true, true, Some(Overlay)),
-            (NO_MOUNT, false, false, false, false, NO_MOUNT),
-            (None, true, false, true, true, None),
+            (Some(Bind), false, false, DEFERRED, true, Some(Bind)),
+            (Some(Overlay), false, false, VAR_MOUNTS, true, Some(Overlay)),
+            (NO_MOUNT, false, false, None, false, NO_MOUNT),
+            (None, true, false, DEFERRED, true, None),
         ];
-        for (mount, transient, pinned, deferred, fstab, expected) in cases {
+        for (mount, transient, pinned, xattr, fstab, expected) in cases {
             let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
             td.create_dir_all("state/os/default/var")?;
             td.create_dir_all("state/deploy/abc")?;
             td.symlink("../../os/default/var", "state/deploy/abc/var")?;
-            if deferred {
-                td.setxattr("state/os/default/var", DEFER_VAR_XATTR, b"")?;
+            if let Some(xattr) = xattr {
+                td.setxattr("state/os/default/var", xattr, b"")?;
             }
             td.create_dir_all("root/etc")?;
             if fstab {
@@ -1251,7 +1272,7 @@ mod tests {
                 td.open_dir("state/deploy/abc")?,
                 td.open_dir("root")?,
             );
-            let case = format!("{mount:?} {transient} {pinned} {deferred} {fstab}");
+            let case = format!("{mount:?} {transient} {pinned} {xattr:?} {fstab}");
             assert_eq!(got.mount, expected, "{case}");
             assert_eq!(got.transient, transient, "{case}");
         }

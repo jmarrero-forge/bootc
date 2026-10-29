@@ -105,6 +105,20 @@ what is not on a mounted filesystem, and each empty mounted filesystem gets its
 part, so nothing is stored twice. With a filesystem mounted on `/var` itself,
 the state directory stays empty, but for libostree's stamp on ostree.
 
+When a filesystem is mounted on `/var` itself, bootc also sets the extended
+attribute `user.bootc.var-mounts` on the deployment's state directory for
+`/var`. On composefs it tells setup-root to leave `/var` to that filesystem's
+fstab entry instead of bind-mounting the state directory over it, as for
+`--defer-var` (see **bootc-setup-root-conf**(5)). Only an fstab entry counts:
+with a native `var.mount` unit and no fstab entry for `/var`, setup-root still
+bind-mounts the state directory and the filesystem goes unused, unless the
+image's setup-root-conf sets `mount = "none"` under `[var]` (it is read from
+the initramfs, so the initramfs must be rebuilt). The same goes for a sealed
+image (a UKI or Android boot image with fs-verity enforced), where setup-root
+ignores the attribute. An initramfs that predates this
+ignores it too: switching or rolling back to such an image bind-mounts the
+state directory, with the `/var` seeded at installation, over that filesystem.
+
 Tools can tell whether a bootc binary supports `--initialize-var-mounts` by
 looking for `initialize-var-mounts` in the `Features:` list of
 `bootc --version`.
