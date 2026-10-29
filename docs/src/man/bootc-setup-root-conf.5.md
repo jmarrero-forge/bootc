@@ -83,16 +83,17 @@ Controls how `/var` is mounted from the deployment state directory.
     (see below) to get a fresh tmpfs on every boot.
 
   Without a `mount` (or `transient`) setting, `none` also applies to a system
-  installed with `bootc install --defer-var` (its stateroot `/var` has the
-  `user.bootc.defer-var` extended attribute) when the deployment's
-  `/etc/fstab` has a mount entry for `/var`, so that systemd mounts that
-  filesystem there, like on ostree systems. As in ostree, an entry with
-  `noauto` counts too. Swap entries and lines with fewer than three fields
-  don't. An explicit `mount = "bind"` keeps the bind mount.
+  installed with `bootc install --defer-var`, or with `--initialize-var-mounts`
+  onto a filesystem mounted on `/var` (its stateroot `/var` has the
+  `user.bootc.defer-var` or `user.bootc.var-mounts` extended attribute), when
+  the deployment's `/etc/fstab` has a mount entry for `/var`, so that systemd
+  mounts that filesystem there, like on ostree systems. As in ostree, an entry
+  with `noauto` counts too. Swap entries and lines with fewer than three
+  fields don't. An explicit `mount = "bind"` keeps the bind mount.
 
   On a sealed boot (a UKI booted with Secure Boot enabled), setup-root
-  ignores the attribute, which nothing verifies, and doesn't read the fstab:
-  only this file, part of the UKI's initramfs, decides. A sealed image whose
+  ignores these attributes, which nothing verifies, and doesn't read the
+  fstab: only this file, part of the UKI's initramfs, decides. A sealed image whose
   `/var` is a filesystem of its own sets `mount = "none"` here.
 
 For a fresh, ephemeral `/var` on every boot (e.g. for stateless or kiosk

@@ -36,6 +36,29 @@ pub(crate) const STATE_FEATURE: &str = "state-initialize-var";
 
 const VAR: &str = "var";
 
+/// Marks a stateroot var whose /var at boot is a filesystem that
+/// `--initialize-var-mounts` found mounted on the target's /var: composefs
+/// setup-root then leaves /var to that filesystem's fstab entry instead of
+/// bind-mounting the stateroot var over it. See
+/// [`bootc_initramfs_setup::VAR_MOUNTS_XATTR`].
+pub(crate) const VAR_MOUNTS_XATTR: &str = bootc_initramfs_setup::VAR_MOUNTS_XATTR;
+
+/// Set [`VAR_MOUNTS_XATTR`] on the stateroot var at `var` (relative to
+/// `root`) when `mounts` (relative to /var) include a filesystem on /var
+/// itself, whether it gets filled or holds data already.
+pub(crate) fn mark_var_filesystem(
+    root: &Dir,
+    var: &Utf8Path,
+    mounts: &[Utf8PathBuf],
+) -> Result<()> {
+    if !mounts.iter().any(|m| m.as_str().is_empty()) {
+        return Ok(());
+    }
+    root.setxattr(var, VAR_MOUNTS_XATTR, b"").with_context(|| {
+        format!("Setting {VAR_MOUNTS_XATTR} on {var} (this needs user extended attributes)")
+    })
+}
+
 /// The path of a mount (relative to /var) from the installation root.
 pub(crate) fn target_path(mount: &Utf8Path) -> Utf8PathBuf {
     if mount.as_str().is_empty() {
@@ -1550,6 +1573,26 @@ mod tests {
             &mut paths,
         );
         assert_eq!(paths, vec![Utf8PathBuf::from("opt"), "opt/app".into()]);
+        Ok(())
+    }
+
+    #[test]
+    fn var_filesystem_xattr() -> Result<()> {
+        // Only a filesystem on /var itself gets the stateroot var marked
+        for (mounts, marked) in [
+            (&[][..], false),
+            (&["opt/app"][..], false),
+            (&[""][..], true),
+            (&["", "opt/app"][..], true),
+        ] {
+            let root = TempDir::new(ambient_authority())?;
+            root.create_dir_all("state/var")?;
+            mark_var_filesystem(&root, "state/var".into(), &paths(mounts))?;
+            let xattr = root.getxattr("state/var", VAR_MOUNTS_XATTR)?;
+            assert_eq!(xattr.is_some(), marked, "{mounts:?}");
+            // The stateroot var itself stays as it is
+            assert_eq!(root.open_dir("state/var")?.entries()?.count(), 0);
+        }
         Ok(())
     }
 
