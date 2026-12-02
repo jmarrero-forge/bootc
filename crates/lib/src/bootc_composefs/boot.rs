@@ -103,6 +103,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::bootc_composefs::boot_partition::BootPartition;
+use crate::bootc_composefs::repo::BootImage;
 use crate::bootc_composefs::state::{get_booted_bls, write_composefs_state};
 use crate::bootc_composefs::status::build_composefs_karg;
 use crate::bootc_composefs::uki_addon::{UkiAddonType, UkiAddonsList, list_installed_uki_addons};
@@ -112,20 +113,14 @@ use crate::composefs_consts::{
 };
 use crate::parsers::bls_config::{BLSConfig, BLSConfigType, EFIKey};
 use crate::spec::BootloaderKind;
+use crate::store::{ComposefsRepository, Storage};
 use crate::task::Task;
-use crate::{
-    bootc_composefs::repo::open_composefs_repo,
-    store::{ComposefsRepository, Storage},
-};
 use crate::{
     bootc_composefs::status::get_sorted_grub_uki_boot_entries,
     install::{AbootDiskLayout, PostFetchState},
 };
 use crate::{
-    composefs_consts::{
-        BOOT_LOADER_ENTRIES, STAGED_BOOT_LOADER_ENTRIES, STATE_DIR_RELATIVE, UKI_NAME_PREFIX,
-        USER_CFG, USER_CFG_STAGED,
-    },
+    composefs_consts::{STATE_DIR_RELATIVE, UKI_NAME_PREFIX, USER_CFG, USER_CFG_STAGED},
     spec::{Bootloader, Host},
 };
 use crate::{parsers::grub_menuconfig::MenuEntry, store::BootedComposefs};
@@ -589,10 +584,10 @@ pub(crate) fn get_global_uki_addon_name(name: &str) -> String {
     format!("{UKI_NAME_PREFIX}{name_wo_suffix}{EFI_ADDON_FILE_EXT}")
 }
 
-/// Compute SHA256Sum of VMlinuz + Initrd
+/// Compute SHA256Sum of vmlinuz + Initrd
 ///
 /// # Arguments
-/// * entry - BootEntry containing VMlinuz and Initrd
+/// * entry - BootEntry containing vmlinuz and Initrd
 /// * repo - The composefs repository
 #[context("Computing boot digest")]
 fn compute_boot_digest(
@@ -642,7 +637,7 @@ fn compute_boot_digest_type1(dir: &Dir) -> Result<String> {
 /// Compute SHA256Sum of .linux + .initrd section of the UKI
 ///
 /// # Arguments
-/// * entry - BootEntry containing VMlinuz and Initrd
+/// * entry - BootEntry containing vmlinuz and Initrd
 /// * repo - The composefs repository
 #[context("Computing boot digest")]
 pub(crate) fn compute_boot_digest_uki<R: Read + Seek>(uki_reader: &mut R) -> Result<String> {
@@ -689,7 +684,7 @@ pub(crate) fn compute_boot_digest_aboot<R: Read + Seek>(
     Ok(hex::encode(hasher.finish()?))
 }
 
-/// Given the SHA256 sum of current VMlinuz + Initrd combo, find boot entry with the same SHA256Sum
+/// Given the SHA256 sum of current vmlinuz + Initrd combo, find boot entry with the same SHA256Sum
 ///
 /// # Returns
 /// Returns the directory name that has the same sha256 digest for vmlinuz + initrd as the one
@@ -814,10 +809,10 @@ fn replace_composefs_karg(cmdline: &mut Cmdline, new_karg: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sets up and writes BLS entries and binaries (VMLinuz + Initrd) to disk
+/// Sets up and writes BLS entries and binaries (vmlinuz + Initrd) to disk
 ///
 /// # Returns
-/// Returns the SHA256Sum of VMLinuz + Initrd combo. Error if any
+/// Returns the SHA256Sum of vmlinuz + Initrd combo. Error if any
 #[context("Setting up BLS boot")]
 pub(crate) fn setup_composefs_bls_boot(
     setup_type: BootSetupType,
@@ -1052,58 +1047,9 @@ pub(crate) fn setup_composefs_bls_boot(
         }
     };
 
-    let loader_path = entry_paths.config_path.join("loader");
-
-    let (config_path, booted_bls) = if is_upgrade {
-        let boot_dir = Dir::open_ambient_dir(&entry_paths.config_path, ambient_authority())?;
-
-        let BootSetupType::Upgrade((_, booted_cfs, ..)) = setup_type else {
-            // This is just for sanity
-            unreachable!("enum mismatch");
-        };
-
-        let mut booted_bls = get_booted_bls(&boot_dir, booted_cfs)?;
-        booted_bls.sort_key = Some(secondary_sort_key(&os_id));
-
-        let staged_path = loader_path.join(STAGED_BOOT_LOADER_ENTRIES);
-
-        // Delete the staged entries directory if it exists as we want to overwrite the entries
-        // anyway
-        if boot_dir
-            .remove_all_optional(TYPE1_ENT_PATH_STAGED)
-            .context("Failed to remove staged directory")?
-        {
-            tracing::debug!("Removed existing staged entries directory");
-        }
-
-        // This will be atomically renamed to 'loader/entries' on shutdown/reboot
-        (staged_path, Some(booted_bls))
-    } else {
-        (loader_path.join(BOOT_LOADER_ENTRIES), None)
-    };
-
-    create_dir_all(&config_path).with_context(|| format!("Creating {:?}", config_path))?;
-
-    let loader_entries_dir = Dir::open_ambient_dir(&config_path, ambient_authority())
-        .with_context(|| format!("Opening {config_path:?}"))?;
-
-    loader_entries_dir.atomic_write(
-        type1_entry_conf_file_name(&os_id, &bls_config.version(), FILENAME_PRIORITY_PRIMARY),
-        bls_config.to_string().as_bytes(),
-    )?;
-
-    if let Some(booted_bls) = booted_bls {
-        loader_entries_dir.atomic_write(
-            type1_entry_conf_file_name(&os_id, &booted_bls.version(), FILENAME_PRIORITY_SECONDARY),
-            booted_bls.to_string().as_bytes(),
-        )?;
-    }
-
-    let owned_loader_entries_fd = loader_entries_dir
-        .reopen_as_ownedfd()
-        .context("Reopening as owned fd")?;
-
-    rustix::fs::fsync(owned_loader_entries_fd).context("fsync")?;
+    let boot_dir = Dir::open_ambient_dir(&entry_paths.config_path, ambient_authority())
+        .with_context(|| format!("Opening {:?}", entry_paths.config_path))?;
+    write_type1_entries(&boot_dir, &setup_type, &os_id, &bls_config)?;
 
     Ok(boot_digest)
 }
@@ -1861,6 +1807,54 @@ fn write_grub_uki_menuentry(
     Ok(())
 }
 
+/// Writes a deployment's Type 1 boot entry. A staged deployment replaces any
+/// earlier staged one, whose entry may have another version in its file name,
+/// and keeps the booted deployment's entry next to it.
+fn write_type1_entries(
+    boot_dir: &Dir,
+    setup_type: &BootSetupType,
+    os_id: &str,
+    entry: &BLSConfig,
+) -> Result<()> {
+    let (entries_path, booted_bls) = match setup_type {
+        BootSetupType::Setup(..) => (TYPE1_ENT_PATH, None),
+
+        BootSetupType::Upgrade((_, booted_cfs, ..)) => {
+            boot_dir
+                .remove_all_optional(TYPE1_ENT_PATH_STAGED)
+                .with_context(|| format!("Removing {TYPE1_ENT_PATH_STAGED}"))?;
+
+            let mut booted_bls = get_booted_bls(boot_dir, booted_cfs)?;
+            booted_bls.sort_key = Some(secondary_sort_key(os_id));
+
+            (TYPE1_ENT_PATH_STAGED, Some(booted_bls))
+        }
+    };
+
+    boot_dir
+        .create_dir_all(entries_path)
+        .with_context(|| format!("Creating {entries_path}"))?;
+    let entries_dir = boot_dir.open_dir(entries_path)?;
+
+    entries_dir
+        .atomic_write(
+            type1_entry_conf_file_name(os_id, &entry.version(), FILENAME_PRIORITY_PRIMARY),
+            entry.to_string().as_bytes(),
+        )
+        .context("Writing conf file")?;
+
+    if let Some(booted_bls) = booted_bls {
+        entries_dir.atomic_write(
+            type1_entry_conf_file_name(os_id, &booted_bls.version(), FILENAME_PRIORITY_SECONDARY),
+            booted_bls.to_string().as_bytes(),
+        )?;
+    }
+
+    rustix::fs::fsync(entries_dir.reopen_as_ownedfd()?).context("fsync")?;
+
+    Ok(())
+}
+
 #[context("Writing systemd UKI config")]
 fn write_systemd_uki_config(
     esp_dir: &Dir,
@@ -1872,7 +1866,6 @@ fn write_systemd_uki_config(
     bootloader: &Bootloader,
 ) -> Result<()> {
     let os_id = os_id.as_deref().unwrap_or("bootc");
-    let primary_sort_key = primary_sort_key(os_id);
 
     let mut bls_conf = BLSConfig::default();
     bls_conf
@@ -1883,56 +1876,10 @@ fn write_systemd_uki_config(
                 bootloader,
             ),
         })
-        .with_sort_key(primary_sort_key.clone())
+        .with_sort_key(primary_sort_key(os_id))
         .with_version(version.unwrap_or_else(|| id.to_hex()));
 
-    let (entries_dir, booted_bls) = match setup_type {
-        BootSetupType::Setup(..) => {
-            esp_dir
-                .create_dir_all(TYPE1_ENT_PATH)
-                .with_context(|| format!("Creating {TYPE1_ENT_PATH}"))?;
-
-            (esp_dir.open_dir(TYPE1_ENT_PATH)?, None)
-        }
-
-        BootSetupType::Upgrade((_, booted_cfs, ..)) => {
-            // An earlier staged deployment's entry may have another version in
-            // its file name, so writing ours wouldn't overwrite it
-            esp_dir
-                .remove_all_optional(TYPE1_ENT_PATH_STAGED)
-                .with_context(|| format!("Removing {TYPE1_ENT_PATH_STAGED}"))?;
-
-            esp_dir
-                .create_dir_all(TYPE1_ENT_PATH_STAGED)
-                .with_context(|| format!("Creating {TYPE1_ENT_PATH_STAGED}"))?;
-
-            let mut booted_bls = get_booted_bls(&esp_dir, booted_cfs)?;
-            booted_bls.sort_key = Some(secondary_sort_key(os_id));
-
-            (esp_dir.open_dir(TYPE1_ENT_PATH_STAGED)?, Some(booted_bls))
-        }
-    };
-
-    entries_dir
-        .atomic_write(
-            type1_entry_conf_file_name(os_id, &bls_conf.version(), FILENAME_PRIORITY_PRIMARY),
-            bls_conf.to_string().as_bytes(),
-        )
-        .context("Writing conf file")?;
-
-    if let Some(booted_bls) = booted_bls {
-        entries_dir.atomic_write(
-            type1_entry_conf_file_name(os_id, &booted_bls.version(), FILENAME_PRIORITY_SECONDARY),
-            booted_bls.to_string().as_bytes(),
-        )?;
-    }
-
-    let esp_dir = esp_dir
-        .reopen_as_ownedfd()
-        .context("Reopening as owned fd")?;
-    rustix::fs::fsync(esp_dir).context("fsync")?;
-
-    Ok(())
+    write_type1_entries(esp_dir, setup_type, os_id, &bls_conf)
 }
 
 #[context("Setting up UKI boot")]
@@ -2864,6 +2811,10 @@ fn validate_aboot_disk_layout(
 pub(crate) async fn setup_composefs_boot(
     root_setup: &RootSetup,
     state: &State,
+    repo: &crate::store::ComposefsRepository,
+    boot_image: BootImage,
+    image_root: &Dir,
+    composefs_mnt_fd: std::os::fd::OwnedFd,
     pull_result: &composefs_oci::PullResult<Sha512HashValue>,
     allow_missing_fsverity: bool,
 ) -> Result<()> {
@@ -2877,19 +2828,13 @@ pub(crate) async fn setup_composefs_boot(
         "Setting up composefs boot",
     );
 
-    let mut repo = open_composefs_repo(&root_setup.physical_root)?;
-    if allow_missing_fsverity {
-        repo.set_insecure()?;
-    }
-
-    let repo = Arc::new(repo);
-
-    let crate::bootc_composefs::repo::BootImage {
-        id,
+    let BootImage {
+        entries,
         boot_ids,
         fs,
-        entries,
-    } = crate::bootc_composefs::repo::prepare_boot_image(&repo, pull_result)?;
+        id,
+    } = boot_image;
+
     let entry = primary_boot_entry(&entries)?;
     let boot_type = BootType::from(entry);
 
@@ -2900,11 +2845,6 @@ pub(crate) async fn setup_composefs_boot(
         };
         validate_aboot_disk_layout(encoding, root_setup.aboot_disk_layout)?;
     }
-
-    let composefs_mnt_fd = repo
-        .mount(&id.to_hex())
-        .context("Failed to mount composefs image")?;
-    let image_root = Dir::reopen_dir(&composefs_mnt_fd)?;
 
     if boot_type == BootType::Aboot {
         super::aboot::require_aboot_deploy_in_image(&image_root)?;
@@ -2925,12 +2865,6 @@ pub(crate) async fn setup_composefs_boot(
         &repo,
         &fs,
     )?;
-
-    let repo = Arc::try_unwrap(repo).map_err(|_| {
-        anyhow::anyhow!(
-            "BUG: Arc<Repository> still has other references after boot image generation"
-        )
-    })?;
 
     let (provisional_deploy_id, provisional_format) = (id.clone(), repo.erofs_version());
     let (boot_digest, deploy_id) = match boot_type {

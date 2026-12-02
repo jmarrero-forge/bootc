@@ -198,7 +198,7 @@ and `/home`.  The choice for how these work is up to the base image, but
 a common default for generic base images is to have both be machine-local persistent state.
 In this model `/home` would be a symlink to `/var/home/someuser`.
 
-#### Injecting users and SSH keys via at system provisioning time
+#### Injecting users and SSH keys at system provisioning time
 
 For base images where `/etc` and `/var` are configured to persist by default, it
 will then be generally supported to inject users via "installers" such
@@ -359,7 +359,7 @@ or manage the membership as image content.
 #### tmpfiles.d use for setting ownership
 
 Systemd's [tmpfiles.d](https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html) provides a way
-to define files and directories in a way that will be processes at startup as needed. One way to work around
+to define files and directories in a way that will be processed at startup as needed. One way to work around
 SELinux security context and user or group ownership of a directory or file can be by using the z or Z directives.
 
 These directives will adjust the access mode, user and group ownership and the SELinux security context as

@@ -144,6 +144,7 @@ mod aleph;
 pub(crate) mod baseline;
 pub(crate) mod completion;
 pub(crate) mod config;
+pub(crate) mod defer_var;
 mod osbuild;
 pub(crate) mod osconfig;
 
@@ -175,6 +176,7 @@ use clap::ValueEnum;
 use fn_error_context::context;
 use linux_kernel_cmdline::utf8::{Cmdline, CmdlineOwned};
 use ostree::gio;
+use ostree_ext::composefs::fsverity::FsVerityHashValue;
 use ostree_ext::ostree;
 use ostree_ext::ostree_prepareroot::{ComposefsState, Tristate};
 use ostree_ext::prelude::Cast;
@@ -197,7 +199,7 @@ use crate::bootc_composefs::{
     status::get_container_manifest_and_config,
 };
 use crate::bootc_kargs::{INITRD_ARG_PREFIX, ROOTFLAGS_KEY};
-use crate::boundimage::{BoundImage, ResolvedBoundImage};
+use crate::boundimage::{BoundImage, ResolvedBoundImage, pull_images};
 use crate::containerenv::ContainerExecutionInfo;
 use crate::deploy::{
     MergeState, PreparedPullResult, PullProgress, prepare_for_pull, pull_from_prepared,
@@ -224,6 +226,8 @@ const ALONGSIDE_ROOT_MOUNT: &str = "/target";
 pub(crate) const DESTRUCTIVE_CLEANUP: &str = "etc/bootc-destructive-cleanup";
 /// This is an ext4 special directory we need to ignore.
 const LOST_AND_FOUND: &str = "lost+found";
+/// Optional features of this binary, listed by `bootc --version`.
+pub(crate) const FEATURES: &[&str] = &[defer_var::FEATURE];
 /// The mount path for selinux
 const SELINUXFS: &str = "/sys/fs/selinux";
 /// The mount path for uefi
@@ -483,31 +487,6 @@ impl InstallComposefsOpts {
         }
         Ok(())
     }
-
-    /// The composefs backend doesn't install logically bound images yet
-    /// (<https://github.com/bootc-dev/bootc/issues/2540>), so fail rather
-    /// than install a system that is missing them.
-    pub(crate) fn validate_bound_images(
-        &self,
-        bound_images: BoundImagesOpt,
-        root: &Dir,
-    ) -> Result<()> {
-        if !self.composefs_backend || bound_images == BoundImagesOpt::Skip {
-            return Ok(());
-        }
-        let images = crate::boundimage::query_bound_images(root)?;
-        if !images.is_empty() {
-            let images = images
-                .iter()
-                .map(|i| i.image.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            anyhow::bail!(
-                "Logically bound images are not supported with the composefs backend (found {images}); use --bound-images skip to install without them"
-            );
-        }
-        Ok(())
-    }
 }
 
 #[cfg(feature = "install-to-disk")]
@@ -603,6 +582,13 @@ pub(crate) struct InstallTargetFilesystemOpts {
     /// its UUID will be used.
     #[clap(long)]
     pub(crate) boot_mount_spec: Option<String>,
+
+    /// Do not seed the deployment's state directory with the image's /var.
+    ///
+    /// The installed system then starts with an empty /var, for the caller
+    /// to fill, e.g. on a separate filesystem.
+    #[clap(long)]
+    pub(crate) defer_var: bool,
 
     /// Initialize the system in-place; at the moment, only one mode for this is implemented.
     /// In the future, it may also be supported to set up an explicit "dual boot" system.
@@ -1148,10 +1134,14 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
     // so only create it via init_osname if it doesn't exist
     // (ideally this would be handled by init_osname)
     let stateroot_path = format!("ostree/deploy/{stateroot}");
-    if !sysroot_dir.try_exists(stateroot_path)? {
+    if !sysroot_dir.try_exists(&stateroot_path)? {
         sysroot
             .init_osname(stateroot, cancellable)
             .context("initializing stateroot")?;
+    }
+    if root_setup.defer_var {
+        let var = format!("{stateroot_path}/var");
+        defer_var::mark(&sysroot_dir, var.as_str().into(), sepolicy)?;
     }
 
     state.tempdir.create_dir("temp-run")?;
@@ -1494,6 +1484,8 @@ pub(crate) struct RootSetup {
     pub(crate) disk_install: bool,
     /// True if we should skip finalizing
     skip_finalize: bool,
+    /// Do not seed the stateroot's /var from the image
+    pub(crate) defer_var: bool,
     boot: Option<MountSpec>,
     pub(crate) kargs: CmdlineOwned,
 }
@@ -1859,7 +1851,7 @@ async fn prepare_install(
     // ostree's prepare-root.conf is read from the running root even with
     // --source-imgref, like the install configuration: tools such as
     // bootc-image-builder run bootc from the image they install. Convert the
-    // keyfile to a hashmap because GKeyFile isnt Send for probably bad reasons.
+    // keyfile to a hashmap because GKeyFile isn't Send for probably bad reasons.
     let ostree_prepareroot_config = ostree_prepareroot::load_config_from_root(&rootfs)?
         .map(|kf| -> Result<HashMap<String, String>> {
             let mut r = HashMap::new();
@@ -1894,8 +1886,6 @@ async fn prepare_install(
         config_opts.stateroot.as_deref(),
         config_stateroot,
     )?;
-
-    composefs_options.validate_bound_images(config_opts.bound_images, &rootfs)?;
 
     if !composefs_options.composefs_backend
         && (composefs_options.uki_addon_opts.scoped.is_some()
@@ -2183,14 +2173,15 @@ async fn install_with_sysroot(
     Ok(())
 }
 
-enum BoundImages {
+#[derive(Debug)]
+pub enum BoundImages {
     Skip,
     Resolved(Vec<ResolvedBoundImage>),
     Unresolved(Vec<BoundImage>),
 }
 
 impl BoundImages {
-    async fn from_state(state: &State) -> Result<Self> {
+    pub(crate) async fn from_state(state: &State) -> Result<Self> {
         let bound_images = match state.config_opts.bound_images {
             BoundImagesOpt::Skip => BoundImages::Skip,
             others => {
@@ -2349,7 +2340,55 @@ async fn install_to_filesystem_impl(
         let allow_missing_verity = requested_relaxed;
         tag_pulled_image(&rootfs.physical_root, &pull_result)?;
 
-        setup_composefs_boot(rootfs, state, &pull_result, allow_missing_verity).await?;
+        if rootfs.defer_var {
+            defer_var::mark(
+                &rootfs.physical_root,
+                crate::composefs_consts::SHARED_VAR_PATH.into(),
+                state.load_policy()?.as_ref(),
+            )?;
+        }
+
+        state.tempdir.create_dir("temp-run")?;
+        let temp_run = state.tempdir.open_dir("temp-run")?;
+        let storage = Storage::new_composefs_from_state(rootfs, &temp_run)?;
+
+        let repo = storage.get_ensure_composefs()?;
+
+        let boot_image = crate::bootc_composefs::repo::prepare_boot_image(&repo, &pull_result)?;
+
+        let composefs_mnt_fd = repo
+            .mount(&boot_image.id.to_hex())
+            .context("Failed to mount composefs image")?;
+        let image_root = Dir::reopen_dir(&composefs_mnt_fd)?;
+
+        match BoundImages::from_state(state).await? {
+            BoundImages::Skip => {
+                tracing::debug!("Skipping pulling bound images");
+            }
+            BoundImages::Resolved(resolved_bound_images) => {
+                // Now copy each bound image from the host's container storage into the target.
+                for image in resolved_bound_images {
+                    let image = image.image.as_str();
+                    let c_storage = storage.get_ensure_imgstore()?;
+                    c_storage.pull_from_host_storage(image).await?;
+                }
+            }
+            BoundImages::Unresolved(bound_images) => {
+                pull_images(&storage, bound_images).await?;
+            }
+        }
+
+        setup_composefs_boot(
+            rootfs,
+            state,
+            &repo,
+            boot_image,
+            &image_root,
+            composefs_mnt_fd,
+            &pull_result,
+            allow_missing_verity,
+        )
+        .await?;
 
         // Label composefs objects as /usr so they get usr_t rather than
         // default_t (which has no policy match).
@@ -2363,6 +2402,10 @@ async fn install_to_filesystem_impl(
             )
             .context("SELinux labeling of composefs objects")?;
         }
+
+        // Ensure the image storage is SELinux-labeled. This must happen
+        // after all image pulls are complete.
+        storage.ensure_imgstore_labeled()?;
     } else {
         ostree_install(state, rootfs, cleanup).await?;
 
@@ -2757,6 +2800,24 @@ pub enum Cleanup {
     TriggerOnNextBoot,
 }
 
+/// Reinstalling over or alongside an existing OS must not defer its live
+/// /var. Checked before anything on the target is changed.
+fn check_defer_var(
+    defer_var: bool,
+    targeting_host_root: bool,
+    is_already_ostree: bool,
+    replace: Option<ReplaceMode>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !defer_var
+            || !(targeting_host_root
+                || is_already_ostree
+                || replace == Some(ReplaceMode::Alongside)),
+        "--defer-var is not supported over an existing ostree system or with --replace=alongside"
+    );
+    Ok(())
+}
+
 /// Implementation of the `bootc install to-filesystem` CLI command.
 #[context("Installing to filesystem")]
 pub(crate) async fn install_to_filesystem(
@@ -2839,6 +2900,12 @@ pub(crate) async fn install_to_filesystem(
         );
         fsopts.root_path = possible_physical_root;
     };
+    check_defer_var(
+        fsopts.defer_var,
+        targeting_host_root,
+        is_already_ostree,
+        fsopts.replace,
+    )?;
 
     // Get a file descriptor for the root path
     // It will be /target/sysroot on ostree OS, or will be /target
@@ -3035,6 +3102,7 @@ pub(crate) async fn install_to_filesystem(
         boot,
         kargs,
         skip_finalize,
+        defer_var: fsopts.defer_var,
     };
 
     install_to_filesystem_impl(&state, &mut rootfs, cleanup).await?;
@@ -3082,6 +3150,7 @@ pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) ->
             root_path: opts.root_path,
             root_mount_spec: None,
             boot_mount_spec: None,
+            defer_var: false,
             replace: opts.replace,
             skip_finalize: true,
             acknowledge_destructive: opts.acknowledge_destructive,
@@ -3276,6 +3345,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_check_defer_var() {
+        use ReplaceMode::*;
+        // (defer, host root, already ostree, replace, allowed)
+        let cases = [
+            (false, true, true, Some(Alongside), true),
+            (true, false, false, None, true),
+            (true, false, false, Some(Wipe), true),
+            (true, false, false, Some(Alongside), false),
+            (true, false, true, None, false),
+            (true, true, false, None, false),
+        ];
+        for (defer, host_root, ostree, replace, allowed) in cases {
+            let r = check_defer_var(defer, host_root, ostree, replace);
+            assert_eq!(
+                r.err().map(|e| e.to_string()),
+                (!allowed).then(|| "--defer-var is not supported over an existing ostree \
+                     system or with --replace=alongside"
+                    .to_owned()),
+                "{defer} {host_root} {ostree} {replace:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_composefs_opts_validate() {
         let addon = || Some(vec!["addon".to_string()]);
         // (composefs_backend, allow_missing_verity, uki_addon, bootloader, stateroot, valid)
@@ -3363,57 +3456,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(c.block_opts.device, "/dev/vda");
-    }
-
-    #[test]
-    fn test_composefs_opts_validate_bound_images() -> Result<()> {
-        use crate::boundimage::BOUND_IMAGE_DIR;
-        let unbound = cap_std_ext::cap_tempfile::TempDir::new(cap_std::ambient_authority())?;
-        unbound.create_dir_all(BOUND_IMAGE_DIR)?;
-        let bound = cap_std_ext::cap_tempfile::TempDir::new(cap_std::ambient_authority())?;
-        bound.create_dir_all("usr/share/containers/systemd")?;
-        bound.write(
-            "usr/share/containers/systemd/app.image",
-            "[Image]\nImage=quay.io/example/app:latest\n",
-        )?;
-        bound.create_dir_all(BOUND_IMAGE_DIR)?;
-        bound.symlink_contents(
-            "/usr/share/containers/systemd/app.image",
-            format!("{BOUND_IMAGE_DIR}/app.image"),
-        )?;
-
-        // (composefs_backend, bound_images, root binds an image, valid)
-        let cases = [
-            (false, BoundImagesOpt::Stored, true, true),
-            (true, BoundImagesOpt::Stored, false, true),
-            (true, BoundImagesOpt::Stored, true, false),
-            (true, BoundImagesOpt::Pull, true, false),
-            (true, BoundImagesOpt::Skip, true, true),
-        ];
-        for (composefs_backend, bound_images, binds, valid) in cases {
-            let opts = InstallComposefsOpts {
-                composefs_backend,
-                ..Default::default()
-            };
-            let root = if binds { &bound } else { &unbound };
-            assert_eq!(
-                opts.validate_bound_images(bound_images, root).is_ok(),
-                valid,
-                "{opts:?} {bound_images:?} {binds}"
-            );
-        }
-
-        let opts = InstallComposefsOpts {
-            composefs_backend: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            opts.validate_bound_images(BoundImagesOpt::Stored, &bound)
-                .unwrap_err()
-                .to_string(),
-            "Logically bound images are not supported with the composefs backend (found quay.io/example/app:latest); use --bound-images skip to install without them"
-        );
-        Ok(())
     }
 
     #[test]

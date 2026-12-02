@@ -2,7 +2,7 @@
 //!
 //! There could be the following cases (See ./delete.rs:delete_composefs_deployment):
 //! - We delete the bootloader entry but fail to delete image
-//! - We delete bootloader + image but fail to delete the state/unrefenced objects etc
+//! - We delete bootloader + image but fail to delete the state/unreferenced objects etc
 
 use std::collections::HashSet;
 
@@ -14,6 +14,7 @@ use composefs_boot::bootloader::EFI_EXT;
 use composefs_ctl::composefs;
 use composefs_ctl::composefs_boot;
 use composefs_ctl::composefs_oci;
+use ostree_ext::composefs::ImageNotFound;
 use ostree_ext::composefs::fsverity::Sha512HashValue;
 use ostree_ext::composefs_oci::linked_erofs_images;
 use rustix::fs::AtFlags;
@@ -26,6 +27,7 @@ use crate::bootc_composefs::boot::get_global_uki_addon_name;
 use crate::bootc_composefs::uki_addon::UkiAddonType;
 use crate::bootc_composefs::uki_addon::list_installed_uki_addons;
 use crate::bootc_composefs::uki_addon::list_referenced_uki_addons;
+use crate::boundimage::query_bound_images_for_composefs_deployment;
 use crate::{
     bootc_composefs::{
         boot::{BOOTC_UKI_DIR, BootType, get_type1_dir_name, get_uki_addon_dir_name, get_uki_name},
@@ -324,7 +326,7 @@ fn get_boot_dump(booted_cfs: &BootedComposefs, verity: &str) -> Result<Option<Ve
 
     let Ok(verity_to_sha) = verity_to_sha else {
         // We do not want to block on GC if we find corrupted state
-        tracing::warn!("Bad FSVerity '{verity}' when checkign additional roots, skipping");
+        tracing::warn!("Bad FSVerity '{verity}' when checking additional roots, skipping");
         return Ok(None);
     };
 
@@ -666,6 +668,8 @@ pub(crate) async fn composefs_gc(
     let existing_tags = composefs_oci::list_refs(&*booted_cfs.repo)
         .context("Listing OCI tags in composefs repo")?;
 
+    let mut live_bound_images = vec![];
+
     for deployment in host.list_deployments() {
         let verity = &deployment.require_composefs()?.verity;
 
@@ -679,6 +683,20 @@ pub(crate) async fn composefs_gc(
         // new code, its EROFS image is reachable from the manifest and
         // this entry becomes redundant (but harmless).
         additional_roots.push(verity.clone());
+
+        let bound_images = query_bound_images_for_composefs_deployment(booted_cfs, verity);
+
+        match bound_images {
+            Ok(images) => {
+                tracing::debug!("bound_images: {images:?}");
+                live_bound_images.extend(images.iter().map(|i| i.image.clone()));
+            }
+            // This is so ugly, but some aboot tests run without initializing a repo
+            Err(e) if e.downcast_ref::<ImageNotFound>().is_some() => {
+                tracing::warn!("Image {verity} not found when querying bound images. Skipping...")
+            }
+            Err(e) => Err(e)?,
+        };
 
         if let Some(ini) = read_origin(sysroot, verity)? {
             // Collect the container image name for containers-storage GC.
@@ -785,7 +803,9 @@ pub(crate) async fn composefs_gc(
             let imgstore = crate::podstorage::CStorage::create(&sysroot, &run, None)?;
             let roots: std::collections::HashSet<&str> =
                 live_container_images.iter().map(|s| s.as_str()).collect();
-            let pruned = imgstore.prune_except_roots(&roots).await?;
+            let bound_roots: std::collections::HashSet<&str> =
+                live_bound_images.iter().map(|s| s.as_str()).collect();
+            let pruned = imgstore.prune_except_roots(&roots, &bound_roots).await?;
             if !pruned.is_empty() {
                 tracing::info!("Pruned {} images from containers-storage", pruned.len());
             }

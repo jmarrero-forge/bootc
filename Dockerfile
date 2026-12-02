@@ -108,6 +108,15 @@ RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp <<EOF
     if [[ "${boot_type}" == "uki" ]]; then
         /target-rootfs/usr/bin/bootc container split-kernel-and-rootfs --rootfs /target-rootfs --output /kernel
     fi
+
+    # TODO: drop once https://src.fedoraproject.org/rpms/filesystem/pull-request/44 or equivalent
+    # is widely available. For now, manually ensure that /usr has the correct permissions.
+    # The COPY in the fetch stage below is the layer which creates /usr in the
+    # final image, so its mode here is applied at directory creation and
+    # survives the ostree union checkout, which only applies the metadata of
+    # directories it creates. This also runs before the UKI is sealed in the
+    # sealed-uki stage, so the embedded composefs digest matches this rootfs.
+    chmod 0555 /target-rootfs/usr
 EOF
 
 FROM scratch as fetch
@@ -126,15 +135,18 @@ RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
 
     cd /run/hack/ && SKIP_CONFIGS="${SKIP_CONFIGS}" ./provision-fetch.sh
 
-    pkgs_to_install=()
+    pkgs_to_install=(fsverity-utils)
+
+    . /usr/lib/os-release
+
+    case "${ID}${ID_LIKE:-}" in
+      *centos*|*rhel*)
+        # Enable EPEL for sbsigntools and fsverity-utils
+        dnf -y install epel-release
+        ;;
+    esac
+
     if [[ "${seal_state}" == "sealed" ]]; then
-        . /usr/lib/os-release
-        case "${ID}${ID_LIKE:-}" in
-          *centos*|*rhel*)
-            # Enable EPEL for sbsigntools
-            dnf -y install epel-release
-            ;;
-        esac
         pkgs_to_install+=(sbsigntools)
     fi
 
@@ -148,42 +160,13 @@ RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
         dnf install -y "${pkgs_to_install[@]}"
     fi
 
-    if [[ "$bootloader" == "grub-cc" ]]; then
-        case "$(uname -m)" in
-            x86_64)
-                grub_cc_url=https://kojipkgs.fedoraproject.org/packages/grub2/2.12/60.eln156/x86_64/grub2-efi-x64-cc-2.12-60.eln156.x86_64.rpm
-                ;;
-            aarch64)
-                grub_cc_url=https://kojipkgs.fedoraproject.org/packages/grub2/2.12/60.eln156/aarch64/grub2-efi-aa64-cc-2.12-60.eln156.aarch64.rpm
-                ;;
-            *)
-                echo "Unsupported architecture: $(uname -m)" >&2
-                exit 1
-                ;;
-        esac
-
-        curl --fail --location --retry 5 --retry-all-errors --retry-delay 1 \
-            --output /var/grub-cc.rpm "$grub_cc_url"
+    # systemd's %post runs systemd-machine-id-setup, so any install above that
+    # upgrades or downgrades systemd (e.g. systemd-ukify pulling in a matching
+    # version) writes a real machine ID. Restore the base image's empty file so
+    # test images don't share one; `bootc container lint` checks this.
+    if [ -s /etc/machine-id ]; then
+        truncate -s 0 /etc/machine-id
     fi
-
-    # Currently dnf installs grub-cc at /usr/lib/efi/grub2/1:2.12-60.eln156/EFI/eln/cc/grubx64-cc.efi
-    # which is less than ideal because: 
-    # - the "cc" subdirectory
-    # - no support for installing grub-cc in bootupd
-    #
-    # So we move the binary to /usr/lib/grub-cc/grub-cc.efi so we have a predictale location from which
-    # we can copy the EFI binary to the ESP
-    if [[ "$bootloader" == "grub-cc" ]]; then
-        mkdir /var/grub-cc
-        rpm2archive /var/grub-cc.rpm > /tmp/grub-cc.tar.gz
-        tar -xvz -f /tmp/grub-cc.tar.gz -C /var/grub-cc
-        file=$(find /var/grub-cc -name '*.efi')
-        mkdir -p /usr/lib/grub-cc
-        cp "$file" /usr/lib/grub-cc/grub-cc.efi
-    fi
-
-    rm -rvf /var/grub-cc
-    rm -rvf /var/grub-cc.rpm
 EOF
 
 # Note we don't do any customization here yet
@@ -343,9 +326,6 @@ fi
 # target-base), and so without --bootloader too, which bcvk only takes with it.
 if [[ "${variant}" == composefs* ]]; then
   printf '[install]\nbootloader = "%s"\n' "${bootloader}" > /usr/lib/bootc/install/80-composefs-bootloader.toml
-  # The composefs backend doesn't install logically bound images yet:
-  # https://github.com/bootc-dev/bootc/issues/2540
-  rm -vf /usr/lib/bootc/bound-images.d/*
 fi
 
 if [[ "${boot_type}" == "uki" ]]; then

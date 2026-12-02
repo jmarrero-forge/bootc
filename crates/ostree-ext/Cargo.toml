@@ -9,7 +9,7 @@ version = "0.15.3"
 
 [dependencies]
 # Internal crates
-bootc-utils = { package = "bootc-internal-utils", path = "../utils", version = "1.17.4" }
+bootc-utils = { package = "bootc-internal-utils", path = "../utils", version = "1.17.5" }
 
 # Workspace dependencies
 anyhow = { workspace = true }
@@ -46,7 +46,7 @@ gvariant = "0.5.0"
 indexmap = { version = "2.2.2", features = ["serde"] }
 io-lifetimes = "3"
 libsystemd = "0.7.0"
-ocidir = "0.8.0"
+ocidir = "0.9.0"
 # We re-export this library too.
 ostree = { features = ["v2025_3"], version = "0.20.5" }
 pin-project = "1.0"

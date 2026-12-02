@@ -903,6 +903,9 @@ pub(crate) enum InternalsOpts {
     TestComposefs,
     /// Record the booted aboot slot in persistent deployment state.
     ComposefsAbootReconcile,
+    /// Write a journal entry describing the booted image.
+    /// Called by bootc-log-boot.service on every boot.
+    LogBoot,
     /// Loopback device cleanup helper (internal use only)
     LoopbackCleanupHelper {
         /// Device path to clean up
@@ -940,6 +943,9 @@ pub(crate) enum InternalsOpts {
         /// Whether to perform the three way merge or not
         #[clap(long)]
         merge: bool,
+        /// Output the diff as json
+        #[clap(long)]
+        json: bool,
     },
     #[cfg(feature = "docgen")]
     /// Dump CLI structure as JSON for documentation generation
@@ -1098,6 +1104,22 @@ pub(crate) enum UkiAddonCliOpts {
     },
 }
 
+/// The text of `bootc --version`: the version, then the optional features of
+/// this binary that tools driving bootc can rely on being present.
+fn long_version() -> &'static str {
+    static LONG_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LONG_VERSION
+        .get_or_init(|| format_long_version(clap::crate_version!(), crate::install::FEATURES))
+}
+
+fn format_long_version(version: &str, features: &[&str]) -> String {
+    let features = features
+        .iter()
+        .map(|f| format!("\n - {f}"))
+        .collect::<String>();
+    format!("{version}\nFeatures:{features}")
+}
+
 /// Deploy and transactionally in-place with bootable container images.
 ///
 /// The `bootc` project currently uses ostree-containers as a backend
@@ -1108,7 +1130,7 @@ pub(crate) enum UkiAddonCliOpts {
 #[derive(Debug, Parser, PartialEq, Eq)]
 #[clap(name = "bootc")]
 #[clap(rename_all = "kebab-case")]
-#[clap(version,long_version=clap::crate_version!())]
+#[clap(version, long_version = long_version())]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Opt {
     /// Download and queue an updated container image to apply.
@@ -2578,6 +2600,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
         }
         Opt::Status(opts) => super::status::status(opts).await,
         Opt::Internals(opts) => match opts {
+            InternalsOpts::LogBoot => crate::boot_journal::log_boot(),
             InternalsOpts::ComposefsAbootReconcile => {
                 let storage = get_storage().await?;
                 let digest = match storage.kind()? {
@@ -2741,6 +2764,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 current_etc,
                 new_etc,
                 merge,
+                json,
             } => {
                 let pristine_etc =
                     Dir::open_ambient_dir(pristine_etc, cap_std::ambient_authority())?;
@@ -2754,8 +2778,14 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Failed to get new directory tree"))?;
 
-                let diff = compute_diff(&p, &c, &n)?;
-                print_diff(&diff, &mut std::io::stdout());
+                let diff = compute_diff(&p, &c, &n, &current_etc, &pristine_etc)?;
+
+                if json {
+                    serde_json::to_writer(std::io::stdout(), &diff)
+                        .context("Writing JSON output")?;
+                } else {
+                    print_diff(&diff, &mut std::io::stdout());
+                }
 
                 if merge {
                     etc_merge::merge(&current_etc, &c, &new_etc, &n, &diff)?;
@@ -3414,6 +3444,19 @@ mod tests {
                 .unwrap();
                 assert!(matches!(opt, Opt::LoaderEntries(_)));
             }
+        }
+    }
+
+    #[test]
+    fn test_long_version() {
+        assert_eq!(
+            format_long_version("1.2.3", &["a", "b"]),
+            "1.2.3\nFeatures:\n - a\n - b"
+        );
+        // Every feature we have shows up in `bootc --version`
+        let long = Opt::command().render_long_version();
+        for f in crate::install::FEATURES {
+            assert!(long.contains(&format!("\n - {f}")), "{long}");
         }
     }
 }

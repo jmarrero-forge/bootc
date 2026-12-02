@@ -301,7 +301,7 @@ jobs:
         test_os: ${{ fromJson(needs.compute-ci-level.outputs.integration_os_matrix) }}
         variant: [ostree, composefs]
         filesystem: ["ext4", "xfs", "btrfs"]
-        bootloader: ["grub", "grub-cc", "systemd"]
+        bootloader: ["grub", "systemd"]
         boot_type: ["bls", "uki"]
         seal_state: ["sealed", "unsealed"]
 
@@ -349,20 +349,6 @@ jobs:
           - filesystem: btrfs
             boot_type: uki
             seal_state: unsealed
-
-          # For now only have grub-cc tests in F44
-          - test_os: fedora-45
-            bootloader: grub-cc
-          - test_os: centos-9
-            bootloader: grub-cc
-          - test_os: centos-10
-            bootloader: grub-cc
-          # Not in ostree
-          - variant: ostree
-            bootloader: grub-cc
-          # Not yet "sealed"
-          - bootloader: grub-cc
-            seal_state: sealed
 
     runs-on: ubuntu-26.04
 
@@ -743,15 +729,9 @@ jobs:
     # Cheap aggregation (jq only) — no need for a full VM.
     runs-on: ubuntu-slim
     steps:
-      - name: Check all jobs
-        env:
-          NEEDS: ${{ toJson(needs) }}
-        run: |
-          FAILED=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result | IN("success","skipped") | not) | .key')
-          if [ -n "$FAILED" ]; then
-            echo "The following jobs did not succeed: $FAILED"
-            exit 1
-          fi
+      - uses: bootc-dev/actions/required-checks@main
+        with:
+          needs: ${{ toJson(needs) }}
 
   # Sentinel job — configure this single name in repo required-status-checks settings.
   # With a merge queue active: gates only the light always-run jobs on PRs;
@@ -767,12 +747,6 @@ jobs:
     # Cheap aggregation (jq only) — no need for a full VM.
     runs-on: ubuntu-slim
     steps:
-      - name: Check required jobs
-        env:
-          NEEDS: ${{ toJson(needs) }}
-        run: |
-          FAILED=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result | IN("success","skipped") | not) | .key')
-          if [ -n "$FAILED" ]; then
-            echo "The following jobs did not succeed: $FAILED"
-            exit 1
-          fi
+      - uses: bootc-dev/actions/required-checks@main
+        with:
+          needs: ${{ toJson(needs) }}

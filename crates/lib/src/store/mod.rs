@@ -121,10 +121,11 @@ use crate::bootc_composefs::boot::{
     BootType, EFI_LINUX, mount_esp, mount_esp_readonly, mount_esp_writable,
 };
 use crate::bootc_composefs::boot_partition::BootPartition;
+use crate::bootc_composefs::repo::open_composefs_repo;
 use crate::bootc_composefs::status::{ComposefsCmdline, composefs_booted, get_bootloader};
 use crate::bootc_composefs::{aboot, state::read_boot_type};
 use crate::composefs_consts::{BLS_ENTRY_FILE_PREFIX, TYPE1_ENT_PATH};
-use crate::install::BOOT;
+use crate::install::{BOOT, RootSetup};
 use crate::lsm;
 use crate::podstorage::CStorage;
 use crate::spec::{BootloaderKind, ImageStatus};
@@ -808,6 +809,39 @@ impl Storage {
         })
     }
 
+    /// Open the booted composefs system's deployment state and repository for
+    /// reading, without the boot partition.
+    ///
+    /// Unlike [`BootedStorage::new`], this does not remount `/sysroot`, mount
+    /// the ESP, or migrate boot entries, so it needs no private mount namespace
+    /// and is safe to run unattended at boot. Only the physical root and the
+    /// composefs repository are available: `boot_dir` is `None`, so anything
+    /// that reads bootloader entries fails. `is_ro` is set so that nothing
+    /// tries to write through this accessor.
+    pub(crate) fn open_booted_composefs_readonly(cmdline: &ComposefsCmdline) -> Result<Self> {
+        let physical_root =
+            Dir::open_ambient_dir("/sysroot", ambient_authority()).context("Opening /sysroot")?;
+        let run = Dir::open_ambient_dir("/run", ambient_authority()).context("Opening /run")?;
+        let mut repo = ComposefsRepository::open_path(&physical_root, COMPOSEFS)
+            .context("Opening composefs repository")?;
+        if cmdline.allow_missing_fsverity {
+            repo.set_insecure()?;
+        }
+        Ok(Self {
+            physical_root,
+            physical_root_path: Utf8PathBuf::from("/sysroot"),
+            is_ro: true,
+            boot_dir: None,
+            grub_boot_path: None,
+            boot_mount: None,
+            boot_partition: None,
+            run,
+            ostree: Default::default(),
+            composefs: OnceCell::from(Arc::new(repo)),
+            imgstore: Default::default(),
+        })
+    }
+
     /// Create a new storage accessor from an existing ostree sysroot.
     ///
     /// This is used for non-booted scenarios (e.g., `bootc install`) where
@@ -852,6 +886,34 @@ impl Storage {
             boot_partition: None,
             ostree: ostree_cell,
             composefs: Default::default(),
+            imgstore: Default::default(),
+        })
+    }
+
+    /// Create a new storage accessor from an existing composefs sysroot.
+    ///
+    /// This is used for non-booted scenarios (e.g., `bootc install`) where
+    /// we're operating on a target filesystem rather than the running system.
+    pub fn new_composefs_from_state(root_setup: &RootSetup, run: &Dir) -> Result<Self> {
+        let run = run.try_clone()?;
+
+        let repo = open_composefs_repo(&root_setup.physical_root)?;
+        let repo = Arc::new(repo);
+
+        let cell = OnceCell::new();
+        let _ = cell.set(repo);
+
+        Ok(Self {
+            physical_root: root_setup.physical_root.try_clone()?,
+            physical_root_path: root_setup.physical_root_path.clone(),
+            is_ro: false,
+            run,
+            boot_dir: None,
+            grub_boot_path: None,
+            boot_mount: None,
+            boot_partition: None,
+            ostree: Default::default(),
+            composefs: cell,
             imgstore: Default::default(),
         })
     }
