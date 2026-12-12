@@ -183,7 +183,7 @@ fn flowchart_as_text(diagram: &str) -> Result<String> {
 // tokens after leaving a supported square- or curly-bracket node label.
 fn split_outside_node_label<'a>(line: &'a str, token: &str) -> Option<(&'a str, &'a str)> {
     let index = outside_node_label_tokens(line, token).into_iter().next()?;
-    Some((&line[..index], &line[index + token.len()..]))
+    Some((&line[..index], &line[index + token.as_bytes().len()..]))
 }
 
 fn split_all_outside_node_labels<'a>(line: &'a str, token: &str) -> Option<Vec<&'a str>> {
@@ -195,7 +195,7 @@ fn split_all_outside_node_labels<'a>(line: &'a str, token: &str) -> Option<Vec<&
     let mut start = 0;
     for index in indices {
         parts.push(&line[start..index]);
-        start = index + token.len();
+        start = index + token.as_bytes().len();
     }
     parts.push(&line[start..]);
     Some(parts)
@@ -251,7 +251,7 @@ fn node_parts(node: &str) -> Result<(String, Option<String>)> {
     let node = node.trim();
     let id_end = node
         .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/'))
-        .unwrap_or(node.len());
+        .unwrap_or(node.as_bytes().len());
     let (id, label) = node.split_at(id_end);
     ensure!(!id.is_empty(), "Unsupported Mermaid node syntax: {node}");
     if label.is_empty() {

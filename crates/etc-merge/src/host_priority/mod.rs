@@ -669,7 +669,7 @@ fn replacement_backup(path: &Path, image_leaf: &Leaf<CustomMetadata>) -> Replace
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.as_bytes().len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn backup_path(path: &Path, sha256: &str) -> PathBuf {

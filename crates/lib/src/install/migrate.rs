@@ -2287,7 +2287,7 @@ fn validate_source_digest(source_digest: &str) -> Result<()> {
         "Unsupported source image digest algorithm"
     );
     anyhow::ensure!(
-        encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        encoded.as_bytes().len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Invalid sha256 source image digest"
     );
     Ok(())
