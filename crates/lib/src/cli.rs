@@ -931,6 +931,29 @@ pub(crate) enum InternalsOpts {
         #[clap(long)]
         file_path: Utf8PathBuf,
     },
+    /// Initialize the empty filesystems mounted below ROOT/var from
+    /// IMAGE_VAR, as `install to-filesystem --initialize-var-mounts` does,
+    /// without SELinux labeling (internal use only, for the container
+    /// integration tests)
+    InitializeVarMounts {
+        /// The /var to copy from, in place of the image's
+        #[clap(long)]
+        image_var: Utf8PathBuf,
+        /// Keep hardlinks, as for a composefs image
+        #[clap(long)]
+        hardlinks: bool,
+        /// Fill this stateroot var (relative to ROOT) too, as `--defer-var`
+        /// leaves it
+        #[clap(long, conflicts_with = "fill")]
+        stateroot_var: Option<Utf8PathBuf>,
+        /// Fill only this mount (relative to /var), keeping the others as
+        /// boundaries, as `bootc state initialize-var` does with the
+        /// filesystems that aren't block devices
+        #[clap(long)]
+        fill: Vec<Utf8PathBuf>,
+        /// The installation root, a mountpoint
+        root: Utf8PathBuf,
+    },
     /// Invoked from ostree-ext to complete an installation.
     BootcInstallCompletion {
         /// Path to the sysroot
@@ -1067,6 +1090,19 @@ const LOADER_ENTRIES_SUBCOMMAND: &str = "loader-entries";
 pub(crate) enum StateOpts {
     /// Remove all ostree deployments from this system
     WipeOstree,
+    /// Initialize empty filesystems in /var from the booted image's /var.
+    ///
+    /// Each empty block-device filesystem mounted at or below PATH gets its
+    /// part of the image's /var, as with `install to-filesystem
+    /// --initialize-var-mounts`: for example a volume added after
+    /// installation. Filesystems that already hold data, and other mounts
+    /// such as tmpfs, are left alone. That includes a filesystem that a
+    /// failed copy left partly filled: empty it to have it initialized.
+    InitializeVar {
+        /// Only initialize filesystems mounted at or below this path.
+        #[clap(default_value = "/var")]
+        path: Utf8PathBuf,
+    },
 }
 
 impl InternalsOpts {
@@ -3005,6 +3041,19 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 println!("{}", json);
                 Ok(())
             }
+            InternalsOpts::InitializeVarMounts {
+                image_var,
+                hardlinks,
+                stateroot_var,
+                fill,
+                root,
+            } => crate::install::var_mounts::initialize_for_tests(
+                &root,
+                &image_var,
+                hardlinks,
+                stateroot_var.as_deref(),
+                &fill,
+            ),
             InternalsOpts::DirDiff {
                 pristine_etc,
                 current_etc,
@@ -3179,6 +3228,9 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 sysroot.load(gio::Cancellable::NONE)?;
                 crate::deploy::wipe_ostree(sysroot).await?;
                 Ok(())
+            }
+            StateOpts::InitializeVar { path } => {
+                crate::install::var_mounts::initialize_booted(&path).await
             }
         },
 
@@ -4036,6 +4088,22 @@ mod tests {
                 .unwrap();
                 assert!(matches!(opt, Opt::LoaderEntries(_)));
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_state_initialize_var() {
+        for (args, path) in [
+            (&["bootc", "state", "initialize-var"][..], "/var"),
+            (
+                &["bootc", "state", "initialize-var", "/var/opt/app"],
+                "/var/opt/app",
+            ),
+        ] {
+            assert_eq!(
+                Opt::try_parse_from(args).unwrap(),
+                Opt::State(StateOpts::InitializeVar { path: path.into() })
+            );
         }
     }
 
