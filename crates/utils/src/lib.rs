@@ -6,6 +6,7 @@ mod chroot;
 pub use chroot::*;
 mod command;
 pub use command::*;
+pub mod fstab;
 mod iterators;
 pub use iterators::*;
 pub mod journal_ids;
