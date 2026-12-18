@@ -3,12 +3,14 @@
 use std::{
     ffi::OsString,
     fmt::Debug,
-    io::ErrorKind,
+    io::{ErrorKind, Read as _},
     os::fd::{AsFd, AsRawFd, OwnedFd},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
+use bootc_utils::fstab::Fstab;
+use cap_std_ext::{RootDir, cap_std::fs::Dir};
 use clap::Parser;
 use rustix::{
     fs::{CWD, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
@@ -637,6 +639,117 @@ pub fn gpt_workaround() -> Result<()> {
     }
 }
 
+/// The fstab, relative to the root.
+const FSTAB: &str = "etc/fstab";
+
+/// Set by `bootc install --defer-var` on the stateroot's var, before the
+/// first deployment: the image's /var was not copied there, and /var is the
+/// caller's to provide.
+pub const DEFER_VAR_XATTR: &str = "user.bootc.defer-var";
+
+/// Where the kernel exposes the EFI variables.
+const EFIVARS: &str = "/sys/firmware/efi/efivars";
+/// Set by systemd-stub when it boots a UKI.
+const STUB_INFO_EFIVAR: &str = "StubInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+/// The firmware's Secure Boot state: 4 bytes of attributes, then 1 if enabled.
+const SECURE_BOOT_EFIVAR: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+/// Whether this is a sealed boot, as `efivars` describes it: systemd-stub
+/// booted a UKI with Secure Boot enabled, so the firmware verified the
+/// command line, and with it the composefs digest. A UKI counts as sealed
+/// unless the firmware says that Secure Boot is disabled, or has no Secure
+/// Boot at all (no SecureBoot variable).
+fn sealed_boot(efivars: &Path) -> bool {
+    if !efivars.join(STUB_INFO_EFIVAR).exists() {
+        return false;
+    }
+    match std::fs::read(efivars.join(SECURE_BOOT_EFIVAR)) {
+        Ok(value) => value.get(4) != Some(&0),
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    }
+}
+
+/// Whether `bootc install --defer-var` marked the stateroot var that the
+/// deployment `state` directory's var symlink points to. Errors count as no.
+fn var_deferred(state: impl AsFd) -> bool {
+    let var = match openat(
+        &state,
+        "var",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(var) => var,
+        Err(e) => {
+            eprintln!("warning: opening the state's var: {e}; assuming /var was not deferred");
+            return false;
+        }
+    };
+    match rustix::fs::fgetxattr_query(&var, DEFER_VAR_XATTR) {
+        Ok(_) => true,
+        Err(Errno::NODATA | Errno::NOTSUP) => false,
+        Err(e) => {
+            eprintln!(
+                "warning: reading {DEFER_VAR_XATTR} of the state's var: {e}; assuming /var was not deferred"
+            );
+            false
+        }
+    }
+}
+
+/// The fstab below `root`, as the booted system will see it: symlinks, also
+/// absolute ones, resolve within `root`. `None` if there is none, or it
+/// isn't a regular file.
+fn read_fstab(root: impl AsFd) -> std::io::Result<Option<Fstab>> {
+    let root = RootDir::from(Dir::reopen_dir(&root.as_fd())?);
+    let Some(mut file) = root.open_optional(FSTAB)? else {
+        return Ok(None);
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(Some(Fstab::parse(&contents)))
+}
+
+/// Whether the fstab below `root` mounts a filesystem on /var. This runs on
+/// every composefs boot, which must not fail over the fstab: when it can't be
+/// read, the default /var bind mount is kept, with a warning.
+fn fstab_mounts_var(root: impl AsFd) -> bool {
+    match read_fstab(root) {
+        Ok(fstab) => fstab.is_some_and(|f| f.find_mount("/var").is_some()),
+        Err(e) => {
+            // No tracing subscriber in the initramfs; stderr reaches the journal.
+            eprintln!(
+                "warning: reading /{FSTAB}: {e}; bind-mounting /var from the deployment state"
+            );
+            false
+        }
+    }
+}
+
+/// The `[var]` configuration to mount /var with. Without a `mount` or
+/// `transient` setting, /var is left to the fstab of `root` (the root as it
+/// will be after switch-root, with /etc mounted) when it mounts /var and
+/// `bootc install --defer-var` marked the deployment `state` directory's var,
+/// except on a `sealed` boot, where only the configuration counts. The state
+/// and the fstab are only read when the checks before them passed.
+fn var_config(var: MountConfig, sealed: bool, state: impl AsFd, root: impl AsFd) -> MountConfig {
+    if var.mount.is_some() || var.transient || sealed {
+        return var;
+    }
+    if !var_deferred(state) || !fstab_mounts_var(root) {
+        return var;
+    }
+    eprintln!(
+        "/var was deferred at installation and /etc/fstab mounts it: not bind-mounting the deployment state's var"
+    );
+    MountConfig {
+        mount: Some(MountType::None),
+        ..var
+    }
+}
+
 /// Sets up /sysroot for switch-root
 #[context("Setting up /sysroot")]
 pub fn setup_root(args: Args) -> Result<()> {
@@ -773,7 +886,18 @@ pub fn setup_root(args: Args) -> Result<()> {
     // [var] mount = "none" in setup-root-conf.toml) can change this to
     // MountType::None, which skips the bind-mount entirely and leaves /var
     // as an empty directory from the composefs image for systemd to fill.
-    mount_subdir(visible_root, &state, "var", config.var, MountType::Bind)?;
+    //
+    // So does an fstab entry for /var on a system installed with
+    // --defer-var, like in ostree's generator: binding the state
+    // directory's var over it would make systemd consider /var mounted, and
+    // the filesystem would go unused. Other systems keep the bind mount, as
+    // they had it before. The fstab is read through the /etc mounted above,
+    // as systemd will read it after switch-root. On a sealed boot, nothing
+    // in the deployment state decides this, since none of it is verified:
+    // the configuration in the initramfs (part of the UKI) does.
+    let sealed = sealed_boot(Path::new(EFIVARS));
+    let var = var_config(config.var, sealed, &state, visible_root);
+    mount_subdir(visible_root, &state, "var", var, MountType::Bind)?;
 
     if cfg!(not(feature = "pre-6.15")) {
         // Replace the /sysroot with the new composed root filesystem.
@@ -849,6 +973,161 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    #[test]
+    fn test_read_fstab() -> Result<()> {
+        use cap_std_ext::cap_tempfile::TempDir;
+        use cap_std_ext::dirext::CapStdExtDirExt;
+        const TEXT: &[u8] = b"UUID=v /var ext4 defaults 0 0\n";
+        let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
+        td.create_dir_all("usr/etc")?;
+        td.write("usr/etc/fstab", TEXT)?;
+        let root = td.open_dir(".")?;
+        let symlink = |target: &str| -> Result<()> {
+            td.remove_all_optional("etc")?;
+            td.create_dir("etc")?;
+            // cap-std refuses to create absolute symlinks
+            Ok(rustix::fs::symlinkat(target, &*td, FSTAB)?)
+        };
+        // Symlinks, also absolute ones, resolve below the root
+        symlink("/usr/etc/fstab")?;
+        assert!(read_fstab(&root)?.unwrap().find_mount("/var").is_some());
+        symlink("../usr/etc/fstab")?;
+        assert!(read_fstab(&root)?.unwrap().find_mount("/var").is_some());
+        // An absolute target outside the root doesn't resolve on the host
+        symlink("/etc/os-release")?;
+        assert_eq!(read_fstab(&root)?, None);
+        symlink("/missing")?;
+        assert_eq!(read_fstab(&root)?, None);
+        // A symlink loop is an error, which keeps the bind mount
+        symlink("fstab")?;
+        assert!(read_fstab(&root).is_err());
+        assert!(!fstab_mounts_var(&root));
+        // /etc itself may be a symlink too
+        td.remove_all_optional("etc")?;
+        rustix::fs::symlinkat("/usr/etc", &*td, "etc")?;
+        assert!(fstab_mounts_var(&root));
+        // Anything but a regular file is no fstab
+        td.remove_file("etc")?;
+        td.create_dir_all(FSTAB)?;
+        assert_eq!(read_fstab(&root)?, None);
+        assert!(!fstab_mounts_var(&root));
+        td.remove_all_optional("etc")?;
+        assert_eq!(read_fstab(&root)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_var_deferred() -> Result<()> {
+        use cap_std_ext::cap_tempfile::TempDir;
+        use cap_std_ext::dirext::CapStdExtDirExt;
+        // A deployment state directory's var is a relative symlink to the
+        // stateroot's, as write_composefs_state() makes it
+        let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
+        td.create_dir_all("state/os/default/var")?;
+        td.create_dir_all("state/deploy/abc")?;
+        td.symlink("../../os/default/var", "state/deploy/abc/var")?;
+        let state = td.open_dir("state/deploy/abc")?;
+        assert!(!var_deferred(&state));
+        td.setxattr("state/os/default/var", DEFER_VAR_XATTR, b"")?;
+        assert!(var_deferred(&state));
+        // Any other attribute doesn't count
+        td.create_dir_all("state/deploy/def")?;
+        td.create_dir_all("state/os/other/var")?;
+        td.setxattr("state/os/other/var", "user.bootc.other", b"")?;
+        td.symlink("../../os/other/var", "state/deploy/def/var")?;
+        assert!(!var_deferred(td.open_dir("state/deploy/def")?));
+        // Nor does a missing var
+        td.create_dir_all("state/deploy/ghi")?;
+        assert!(!var_deferred(td.open_dir("state/deploy/ghi")?));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sealed_boot() -> Result<()> {
+        // (systemd-stub's variable, the SecureBoot variable, sealed)
+        let cases: &[(bool, Option<&[u8]>, bool)] = &[
+            // Not booted from a UKI, e.g. a BLS entry or BIOS
+            (false, None, false),
+            (false, Some(&[6, 0, 0, 0, 1]), false),
+            // A UKI with Secure Boot
+            (true, Some(&[6, 0, 0, 0, 1]), true),
+            // A UKI without, or on firmware without Secure Boot
+            (true, Some(&[6, 0, 0, 0, 0]), false),
+            (true, None, false),
+            // A UKI whose Secure Boot state is unknown
+            (true, Some(&[6, 0, 0, 0]), true),
+            (true, Some(&[6, 0, 0, 0, 2]), true),
+        ];
+        for &(stub, secure_boot, expected) in cases {
+            let td = tempfile::tempdir()?;
+            if stub {
+                fs::write(td.path().join(STUB_INFO_EFIVAR), b"\x06\0\0\0s\0d\0")?;
+            }
+            if let Some(v) = secure_boot {
+                fs::write(td.path().join(SECURE_BOOT_EFIVAR), v)?;
+            }
+            assert_eq!(sealed_boot(td.path()), expected, "{stub} {secure_boot:?}");
+        }
+        // A SecureBoot variable that can't be read
+        let td = tempfile::tempdir()?;
+        fs::write(td.path().join(STUB_INFO_EFIVAR), b"")?;
+        fs::create_dir(td.path().join(SECURE_BOOT_EFIVAR))?;
+        assert!(sealed_boot(td.path()));
+        // No EFI at all
+        assert!(!sealed_boot(Path::new("/nonexistent/efivars")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_var_config() -> Result<()> {
+        use MountType::{Bind, Overlay};
+        use cap_std_ext::cap_tempfile::TempDir;
+        use cap_std_ext::dirext::CapStdExtDirExt;
+        const VAR_FSTAB: &str = "UUID=v /var ext4 defaults 0 0\n";
+        const NO_MOUNT: Option<MountType> = Some(MountType::None);
+        // ([var] mount, transient, sealed, deferred, fstab mounts /var, expected mount)
+        let cases = [
+            // Deferred, and the fstab mounts /var: leave it to the fstab
+            (None, false, false, true, true, NO_MOUNT),
+            // Otherwise keep the bind mount
+            (None, false, false, true, false, None),
+            (None, false, false, false, true, None),
+            (None, false, false, false, false, None),
+            // On a sealed boot, only the configuration counts
+            (None, false, true, true, true, None),
+            (NO_MOUNT, false, true, false, false, NO_MOUNT),
+            // An explicit setting wins, whatever the rest
+            (Some(Bind), false, false, true, true, Some(Bind)),
+            (Some(Overlay), false, false, true, true, Some(Overlay)),
+            (NO_MOUNT, false, false, false, false, NO_MOUNT),
+            (None, true, false, true, true, None),
+        ];
+        for (mount, transient, sealed, deferred, fstab, expected) in cases {
+            let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
+            td.create_dir_all("state/os/default/var")?;
+            td.create_dir_all("state/deploy/abc")?;
+            td.symlink("../../os/default/var", "state/deploy/abc/var")?;
+            if deferred {
+                td.setxattr("state/os/default/var", DEFER_VAR_XATTR, b"")?;
+            }
+            td.create_dir_all("root/etc")?;
+            if fstab {
+                td.write("root/etc/fstab", VAR_FSTAB)?;
+            }
+            let var = MountConfig { mount, transient };
+            let got = var_config(
+                var,
+                sealed,
+                td.open_dir("state/deploy/abc")?,
+                td.open_dir("root")?,
+            );
+            let case = format!("{mount:?} {transient} {sealed} {deferred} {fstab}");
+            assert_eq!(got.mount, expected, "{case}");
+            assert_eq!(got.transient, transient, "{case}");
+        }
+        Ok(())
     }
 
     #[test]
