@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use bootc_utils::journal_ids::COMPOSEFS_UPGRADE_JOURNAL_ID;
 use camino::Utf8PathBuf;
 use cap_std_ext::cap_std::fs::Dir;
 use composefs::erofs::format::FormatVersion;
@@ -15,6 +16,7 @@ use ostree_ext::container::ManifestDiff;
 
 use crate::bootc_composefs::finalize::get_etc_diff;
 use crate::bootc_composefs::gc::GCOpts;
+use crate::bootc_composefs::repo::check_host_sigverify;
 use crate::boundimage::pull_bound_images_composefs;
 use crate::delta::Delta;
 use crate::install::UkiAddonOpts;
@@ -611,8 +613,6 @@ pub(crate) async fn upgrade_composefs(
     storage: &Storage,
     composefs: &BootedComposefs,
 ) -> Result<()> {
-    const COMPOSEFS_UPGRADE_JOURNAL_ID: &str = "9c8d7f6e5a4b3c2d1e0f9a8b7c6d5e4f3";
-
     tracing::info!(
         message_id = COMPOSEFS_UPGRADE_JOURNAL_ID,
         bootc.operation = "upgrade",
@@ -628,6 +628,12 @@ pub(crate) async fn upgrade_composefs(
 
     // Preserve the selected source when discarding a failed staged switch.
     let update_image = host.spec.image.clone();
+
+    if !opts.download_opts.from_downloaded
+        && let Some(image) = &update_image
+    {
+        check_host_sigverify(image, opts.from_delta.is_some())?;
+    }
     if !opts.check
         && !opts.download_opts.from_downloaded
         && discard_failed_aboot_update(storage, &host)?
