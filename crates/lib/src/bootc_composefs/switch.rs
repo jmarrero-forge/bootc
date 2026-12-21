@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
+use bootc_utils::journal_ids::{BACKEND_COMPOSEFS, SWITCH_JOURNAL_ID};
 use fn_error_context::context;
 
 use crate::{
     bootc_composefs::{
+        repo::check_host_sigverify,
         status::get_composefs_status,
         update::{
             DoUpgradeOpts, UpdateAction, apply_upgrade_from_downloaded,
@@ -48,15 +50,9 @@ pub(crate) async fn switch_composefs(
         return apply_upgrade_from_downloaded(storage, booted_cfs, &host, &do_upgrade_opts).await;
     }
 
-    if opts.target_imgref.is_some() && opts.enforce_container_sigpolicy {
-        // Parsing a signed reference does not enforce its policy in the composefs pull path.
-        anyhow::bail!(
-            "--target-imgref with --enforce-container-sigpolicy is not supported by the composefs backend"
-        );
-    }
-
     let source = imgref_for_switch(&opts)?;
     let target = target_imgref_for_switch(&opts)?;
+    check_host_sigverify(&source, delta.is_some())?;
     let origin = target.as_ref().unwrap_or(&source);
     if let Some(delta) = delta.as_ref() {
         delta.validate_image_reference(&source)?;
@@ -121,11 +117,23 @@ pub(crate) async fn switch_composefs(
         return handle_unchanged_switch(&opts, &host);
     }
 
-    const COMPOSEFS_SWITCH_JOURNAL_ID: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1";
-
+    // The image fields match the ostree switch entry, so that a query on
+    // SWITCH_JOURNAL_ID reads the same fields on both backends.
+    let old_image = host
+        .spec
+        .image
+        .as_ref()
+        .map(|i| i.image.as_str())
+        .unwrap_or("none");
     tracing::info!(
-        message_id = COMPOSEFS_SWITCH_JOURNAL_ID,
+        message_id = SWITCH_JOURNAL_ID,
+        bootc.backend = BACKEND_COMPOSEFS,
         bootc.operation = "switch",
+        bootc.old_image_reference = old_image,
+        bootc.new_image_reference = &origin.image,
+        bootc.new_image_transport = &origin.transport,
+        bootc.source_image_reference = &source.image,
+        bootc.source_image_transport = &source.transport,
         bootc.target_image = origin.to_string(),
         bootc.source_image = source.to_string(),
         bootc.apply_mode = opts.apply,

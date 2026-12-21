@@ -29,6 +29,7 @@ use crate::bootc_composefs::boot::BootType;
 use crate::bootc_composefs::status::{
     ComposefsCmdline, StagedDeployment, get_sorted_type1_boot_entries,
 };
+use crate::install::defer_var;
 use crate::parsers::bls_config::{BLSConfigType, EFIKey};
 use crate::store::{BootedComposefs, Storage};
 use crate::{
@@ -225,6 +226,16 @@ pub(crate) fn update_boot_digest_in_origin(
     )
 }
 
+/// Later upgrades read the signature verification from the origin's reference and enforce it.
+fn origin_container_ref(imgref: &ImageReference) -> Result<String> {
+    // The conversion below unwraps its transport and panics on one the image proxy rejects.
+    let proxy_ref = imgref.to_image_proxy_ref()?;
+    Ok(format!(
+        "{}:{proxy_ref}",
+        ostree_ext::container::OstreeImageReference::from(imgref.clone()).sigverify
+    ))
+}
+
 /// Creates and populates the composefs state directory for a deployment.
 ///
 /// This function sets up the state directory structure and configuration files
@@ -238,7 +249,8 @@ pub(crate) fn update_boot_digest_in_origin(
 /// * `deployment_id`     - Unique SHA512 hash identifier for this deployment
 /// * `source_imgref`     - Container image reference used to obtain this image
 /// * `target_imgref`     - Optional reference for subsequent updates
-/// * `initialize_var`    - Whether to populate the shared `/var` from the image
+/// * `initialize_var`    - Whether to populate the shared `/var` from the image,
+///                         unless `install --defer-var` marked it
 /// * `boot_type`         - Boot artifact type (`Bls`, `Uki`, or `Aboot`)
 /// * `boot_digest`       - Optional boot digest for verification
 /// * `manifest_digest`   - OCI manifest content digest, stored in the origin file so the
@@ -279,6 +291,11 @@ pub(crate) async fn write_composefs_state(
     )
     .context("Failed to create symlink for /var")?;
 
+    let initialize_var = initialize_var
+        && !defer_var::is_marked(
+            &Dir::open_ambient_dir(&actual_var_path, ambient_authority())
+                .with_context(|| format!("Opening {actual_var_path}"))?,
+        )?;
     initialize_state(
         &root_path,
         &deployment_id.to_hex(),
@@ -288,14 +305,9 @@ pub(crate) async fn write_composefs_state(
     )?;
 
     let target_imgref = target_imgref.unwrap_or(source_imgref);
-    let imgref = target_imgref.to_image_proxy_ref()?;
     let mut config = tini::Ini::new()
         .section("origin")
-        // TODO (Johan-Liebert1): The image won't always be unverified
-        .item(
-            ORIGIN_CONTAINER,
-            format!("ostree-unverified-image:{imgref}"),
-        );
+        .item(ORIGIN_CONTAINER, origin_container_ref(target_imgref)?);
 
     if source_imgref != target_imgref {
         config = config.section(crate::deploy::ORIGIN_BOOTC).item(
@@ -400,5 +412,46 @@ pub(crate) fn get_usr_overlay_status() -> Result<Option<FilesystemOverlay>> {
         }))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::ImageSignature;
+    use ostree_ext::container::OstreeImageReference;
+
+    #[test]
+    fn test_origin_container_ref() {
+        let cases = [
+            (
+                None,
+                "ostree-unverified-image:docker://quay.io/example/os:latest",
+                None,
+            ),
+            (
+                Some(ImageSignature::Insecure),
+                "ostree-unverified-image:docker://quay.io/example/os:latest",
+                None,
+            ),
+            (
+                Some(ImageSignature::ContainerPolicy),
+                "ostree-image-signed:docker://quay.io/example/os:latest",
+                Some(ImageSignature::ContainerPolicy),
+            ),
+        ];
+        for (signature, expected, read_back) in cases {
+            let imgref = ImageReference {
+                image: "quay.io/example/os:latest".into(),
+                transport: "registry".into(),
+                signature,
+            };
+            let origin = origin_container_ref(&imgref).unwrap();
+            assert_eq!(origin, expected);
+            let parsed = ImageReference::from(origin.parse::<OstreeImageReference>().unwrap());
+            assert_eq!(parsed.signature, read_back);
+            assert_eq!(parsed.image, imgref.image);
+            assert_eq!(parsed.transport, imgref.transport);
+        }
     }
 }

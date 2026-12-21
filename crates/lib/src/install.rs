@@ -144,6 +144,8 @@ mod aleph;
 pub(crate) mod baseline;
 pub(crate) mod completion;
 pub(crate) mod config;
+pub(crate) mod defer_var;
+pub(crate) mod migrate;
 mod osbuild;
 pub(crate) mod osconfig;
 
@@ -160,7 +162,10 @@ use std::time::Duration;
 
 use aleph::InstallAleph;
 use anyhow::{Context, Result, anyhow, ensure};
-use bootc_utils::CommandRunExt;
+use bootc_utils::journal_ids::{
+    INSTALL_EXISTING_ROOT_JOURNAL_ID, INSTALL_FILESYSTEM_JOURNAL_ID, INSTALL_FINALIZE_JOURNAL_ID,
+};
+use bootc_utils::{CommandRunExt, EFIVARFS};
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use canon_json::CanonJsonSerialize;
@@ -225,17 +230,20 @@ const ALONGSIDE_ROOT_MOUNT: &str = "/target";
 pub(crate) const DESTRUCTIVE_CLEANUP: &str = "etc/bootc-destructive-cleanup";
 /// This is an ext4 special directory we need to ignore.
 const LOST_AND_FOUND: &str = "lost+found";
+/// Optional features of this binary, listed by `bootc --version`.
+pub(crate) const FEATURES: &[&str] = &[defer_var::FEATURE];
 /// The mount path for selinux
 const SELINUXFS: &str = "/sys/fs/selinux";
-/// The mount path for uefi
-pub(crate) const EFIVARFS: &str = "/sys/firmware/efi/efivars";
 pub(crate) const ARCH_USES_EFI: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
 pub(crate) const EFI_LOADER_INFO: &str = "LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
+/// The ostree repository option for the bootloader backend.
+const REPO_BOOTLOADER: &str = "sysroot.bootloader";
+
 const DEFAULT_REPO_CONFIG: &[(&str, &str)] = &[
     // Default to avoiding grub2-mkconfig etc.
-    ("sysroot.bootloader", "none"),
+    (REPO_BOOTLOADER, "none"),
     // Always flip this one on because we need to support alongside installs
     // to systems without a separate boot partition.
     ("sysroot.bootprefix", "true"),
@@ -580,6 +588,13 @@ pub(crate) struct InstallTargetFilesystemOpts {
     #[clap(long)]
     pub(crate) boot_mount_spec: Option<String>,
 
+    /// Do not seed the deployment's state directory with the image's /var.
+    ///
+    /// The installed system then starts with an empty /var, for the caller
+    /// to fill, e.g. on a separate filesystem.
+    #[clap(long)]
+    pub(crate) defer_var: bool,
+
     /// Initialize the system in-place; at the moment, only one mode for this is implemented.
     /// In the future, it may also be supported to set up an explicit "dual boot" system.
     #[clap(long)]
@@ -646,6 +661,41 @@ pub(crate) struct InstallToExistingRootOpts {
 
     #[clap(flatten)]
     pub(crate) composefs_opts: InstallComposefsOpts,
+
+    /// Acknowledge that this feature is experimental.
+    #[clap(long)]
+    pub(crate) experimental: bool,
+
+    /// Experimental. Requires `--experimental`; preserve the running system's `/var` data into the
+    /// new bootc deployment.
+    ///
+    /// Non-excluded content is copied with reflinks where individual files
+    /// support them, falling back to ordinary copies as needed. Reflinks are
+    /// created per file and are not a snapshot; stop stateful services or use
+    /// a consistent snapshot before copying live database data.
+    ///
+    /// `/var/tmp`, `/var/cache`, `/var/log/journal`, and `/var/lib/containers`
+    /// are always excluded. Repeat `--preserve-var-skip` to add paths relative
+    /// to `/var`. Nested mountpoints are represented by empty directories.
+    ///
+    /// Do not combine this with `--replace=wipe`: wiping the target would erase
+    /// the source `/var` before it can be copied. An abrupt termination may
+    /// leave hidden `.bootc-preserve-var.*` staging directories in the new
+    /// `/var`; they are not automatically removed later. Verify an individual
+    /// entry is an abandoned migration artifact before manually removing it.
+    /// Staged publication is atomic for visibility, but is not guaranteed
+    /// durable across sudden power loss.
+    #[clap(long, requires = "experimental")]
+    pub(crate) preserve_var: bool,
+
+    /// Relative paths below `/var` to leave out while preserving `/var`.
+    /// Requires `--preserve-var`.
+    #[clap(
+        long = "preserve-var-skip",
+        value_name = "PATH",
+        requires = "preserve_var"
+    )]
+    pub(crate) preserve_var_skip: Vec<String>,
 }
 
 #[derive(Debug, clap::Parser, PartialEq, Eq)]
@@ -800,6 +850,17 @@ impl State {
         Ok(())
     }
 
+    /// The kernel arguments for a new install; see [`merge_install_kargs`].
+    pub(crate) fn install_kargs(&self, root_kargs: &Cmdline, kargsd: &Cmdline) -> CmdlineOwned {
+        merge_install_kargs(
+            root_kargs,
+            self.install_config.as_ref(),
+            kargsd,
+            self.config_opts.karg_delete.as_deref(),
+            self.config_opts.karg.as_deref(),
+        )
+    }
+
     /// Return an error if kernel arguments are provided, for prebuilt boot artifacts
     pub(crate) fn require_no_kargs_for_immutable_boot(&self) -> Result<()> {
         if self
@@ -928,6 +989,12 @@ impl SourceInfo {
         composefs_fetch_reference(&self.imageref, self.host_image_id.as_deref())
     }
 
+    /// Whether the source is a temporary local copy of an image, as when
+    /// installing via osbuild. Its path (e.g. `/tmp/...`) is not worth recording.
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.imageref.name.starts_with("/tmp")
+    }
+
     // Inspect container information and convert it to an ostree image reference
     // that pulls from containers-storage.
     #[context("Gathering source info from container env")]
@@ -1040,6 +1107,21 @@ pub(crate) fn print_configuration(opts: InstallPrintConfigurationOpts) -> Result
     anyhow::Ok(install_config.to_canon_json_writer(stdout)?)
 }
 
+/// Set `section.key` options in the configuration of an ostree repository,
+/// like `ostree config set`.
+#[context("Setting ostree repo config")]
+fn set_repo_config(repo: &ostree::Repo, options: &[(&str, &str)]) -> Result<()> {
+    let config = repo.copy_config();
+    for (option, value) in options {
+        let (section, key) = option
+            .split_once('.')
+            .ok_or_else(|| anyhow!("Expected section.key, found {option}"))?;
+        config.set_string(section, key, value);
+    }
+    repo.write_config_and_reload(&config)?;
+    Ok(())
+}
+
 #[context("Creating ostree deployment")]
 async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result<(Storage, bool)> {
     let sepolicy = state.load_policy()?;
@@ -1050,12 +1132,25 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
 
     let stateroot = state.stateroot();
 
+    let sysroot = {
+        let path = format!(
+            "/proc/{}/fd/{}",
+            process::id(),
+            rootfs_dir.as_fd().as_raw_fd()
+        );
+        ostree::Sysroot::new(Some(&gio::File::for_path(path)))
+    };
+
     let has_ostree = rootfs_dir.try_exists("ostree/repo")?;
     if !has_ostree {
-        Task::new("Initializing ostree layout", "ostree")
-            .args(["admin", "init-fs", "--modern", "."])
-            .cwd(rootfs_dir)?
-            .run()?;
+        println!("Initializing ostree layout");
+        // This is what `ostree admin init-fs --modern` does
+        rootfs_dir
+            .create_dir_all(BOOT)
+            .with_context(|| format!("Creating {BOOT}"))?;
+        sysroot
+            .ensure_initialized(cancellable)
+            .context("Initializing ostree layout")?;
     } else {
         println!("Reusing extant ostree layout");
 
@@ -1099,23 +1194,9 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
         .chain(ostree_opts)
         .collect();
 
-    for (k, v) in repo_config.iter() {
-        Command::new("ostree")
-            .args(["config", "--repo", "ostree/repo", "set", k, v])
-            .cwd_dir(rootfs_dir.try_clone()?)
-            .run_capture_stderr()?;
-    }
-
-    let sysroot = {
-        let path = format!(
-            "/proc/{}/fd/{}",
-            process::id(),
-            rootfs_dir.as_fd().as_raw_fd()
-        );
-        ostree::Sysroot::new(Some(&gio::File::for_path(path)))
-    };
     sysroot.load(cancellable)?;
     let repo = &sysroot.repo();
+    set_repo_config(repo, &repo_config)?;
 
     let repo_verity_state = ostree_ext::fsverity::is_verity_enabled(&repo)?;
     let prepare_root_composefs = state
@@ -1142,10 +1223,23 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
     // so only create it via init_osname if it doesn't exist
     // (ideally this would be handled by init_osname)
     let stateroot_path = format!("ostree/deploy/{stateroot}");
-    if !sysroot_dir.try_exists(stateroot_path)? {
+    if !sysroot_dir.try_exists(&stateroot_path)? {
         sysroot
             .init_osname(stateroot, cancellable)
             .context("initializing stateroot")?;
+    }
+    if root_setup.defer_var {
+        let var = format!("{stateroot_path}/var");
+        // The stamp that marking writes keeps libostree from labeling /var
+        // on the first deployment, which it does with the image's policy
+        // whatever bootc's own SELinux state is: do the same.
+        let policy = crate::lsm::new_sepolicy_at(&state.container_root)?;
+        defer_var::mark(
+            &sysroot_dir,
+            var.as_str().into(),
+            defer_var::Backend::Ostree,
+            policy.as_ref(),
+        )?;
     }
 
     state.tempdir.create_dir("temp-run")?;
@@ -1287,64 +1381,12 @@ async fn install_container(
     // config before deploying the commit
     if ostree_ext::bootabletree::commit_has_aboot_img(&merged_ostree_root, None)? {
         tracing::debug!("Setting bootloader to aboot");
-        Command::new("ostree")
-            .args([
-                "config",
-                "--repo",
-                "ostree/repo",
-                "set",
-                "sysroot.bootloader",
-                "aboot",
-            ])
-            .cwd_dir(root_setup.physical_root.try_clone()?)
-            .run_capture_stderr()
+        set_repo_config(&sysroot.repo(), &[(REPO_BOOTLOADER, "aboot")])
             .context("Setting bootloader config to aboot")?;
-        sysroot.repo().reload_config(None::<&gio::Cancellable>)?;
     }
 
     // Keep this in sync with install/completion.rs for the Anaconda fixups
-    let install_config_kargs = state.install_config.as_ref().and_then(|c| c.kargs.as_ref());
-    let install_config_karg_deletes = state
-        .install_config
-        .as_ref()
-        .and_then(|c| c.karg_deletes.as_ref());
-
-    // Final kargs, in order:
-    // - root filesystem kargs
-    // - install config kargs
-    // - kargs.d from container image
-    // - args specified on the CLI
-    let mut kargs = Cmdline::new();
-    let mut karg_deletes = Vec::<&str>::new();
-
-    kargs.extend(&root_setup.kargs);
-
-    if let Some(install_config_kargs) = install_config_kargs {
-        for karg in install_config_kargs {
-            kargs.extend(&Cmdline::from(karg.as_str()));
-        }
-    }
-
-    kargs.extend(&kargsd);
-
-    // delete kargs before processing cli kargs, so cli kargs can override all other configs
-    if let Some(install_config_karg_deletes) = install_config_karg_deletes {
-        for karg_delete in install_config_karg_deletes {
-            karg_deletes.push(karg_delete);
-        }
-    }
-    if let Some(deletes) = state.config_opts.karg_delete.as_ref() {
-        for karg_delete in deletes {
-            karg_deletes.push(karg_delete);
-        }
-    }
-    delete_kargs(&mut kargs, &karg_deletes);
-
-    if let Some(cli_kargs) = state.config_opts.karg.as_ref() {
-        for karg in cli_kargs {
-            kargs.extend(karg);
-        }
-    }
+    let kargs = state.install_kargs(&root_setup.kargs, &kargsd);
 
     // Finally map into &[&str] for ostree_container
     let kargs_strs: Vec<&str> = kargs.iter_str().collect();
@@ -1417,12 +1459,57 @@ async fn install_container(
     }
 
     let aleph = InstallAleph::new(
-        &src_imageref,
+        (!state.source.is_temporary()).then_some(&src_imageref),
         &state.target_imgref,
-        &imgstate,
+        &imgstate.manifest_digest,
+        &imgstate.manifest,
+        &imgstate.configuration,
         &state.selinux_state,
     )?;
     Ok((deployment, aleph))
+}
+
+/// Merge the kernel arguments for a new install, in order:
+/// - root filesystem kargs
+/// - install config kargs
+/// - kargs.d from the container image
+/// - args specified on the CLI
+///
+/// The install config and CLI deletes are applied before the CLI kargs, so
+/// CLI kargs can override all other configs.
+pub(crate) fn merge_install_kargs(
+    root_kargs: &Cmdline,
+    install_config: Option<&config::InstallConfiguration>,
+    kargsd: &Cmdline,
+    cli_karg_deletes: Option<&[String]>,
+    cli_kargs: Option<&[CmdlineOwned]>,
+) -> CmdlineOwned {
+    let mut kargs = Cmdline::new();
+    kargs.extend(root_kargs);
+
+    for karg in install_config
+        .and_then(|c| c.kargs.as_deref())
+        .unwrap_or_default()
+    {
+        kargs.extend(&Cmdline::from(karg.as_str()));
+    }
+
+    kargs.extend(kargsd);
+
+    let karg_deletes = install_config
+        .and_then(|c| c.karg_deletes.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .chain(cli_karg_deletes.unwrap_or_default())
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    delete_kargs(&mut kargs, &karg_deletes);
+
+    for karg in cli_kargs.unwrap_or_default() {
+        kargs.extend(karg);
+    }
+
+    kargs
 }
 
 pub(crate) fn delete_kargs(existing: &mut Cmdline, deletes: &Vec<&str>) {
@@ -1488,6 +1575,8 @@ pub(crate) struct RootSetup {
     pub(crate) disk_install: bool,
     /// True if we should skip finalizing
     skip_finalize: bool,
+    /// Do not seed the stateroot's /var from the image
+    pub(crate) defer_var: bool,
     boot: Option<MountSpec>,
     pub(crate) kargs: CmdlineOwned,
 }
@@ -2105,9 +2194,8 @@ async fn install_with_sysroot(
     boot_uuid: &str,
     bound_images: BoundImages,
     has_ostree: bool,
-) -> Result<()> {
+) -> Result<camino::Utf8PathBuf> {
     let ostree = storage.get_ostree()?;
-    let c_storage = storage.get_ensure_imgstore()?;
 
     // And actually set up the container in that root, returning a deployment and
     // the aleph state (see below).
@@ -2162,17 +2250,18 @@ async fn install_with_sysroot(
             // Now copy each bound image from the host's container storage into the target.
             for image in resolved_bound_images {
                 let image = image.image.as_str();
+                let c_storage = storage.get_ensure_imgstore()?;
                 c_storage.pull_from_host_storage(image).await?;
             }
         }
         BoundImages::Unresolved(bound_images) => {
-            crate::boundimage::pull_images_impl(c_storage, bound_images)
+            crate::boundimage::pull_images(storage, bound_images)
                 .await
                 .context("pulling bound images")?;
         }
     }
 
-    Ok(())
+    Ok(camino::Utf8PathBuf::from(deployment_path.to_string()))
 }
 
 #[derive(Debug)]
@@ -2183,36 +2272,45 @@ pub enum BoundImages {
 }
 
 impl BoundImages {
-    pub(crate) async fn from_state(state: &State) -> Result<Self> {
-        let bound_images = match state.config_opts.bound_images {
-            BoundImagesOpt::Skip => BoundImages::Skip,
-            others => {
-                let queried_images = crate::boundimage::query_bound_images(&state.container_root)?;
-                match others {
-                    BoundImagesOpt::Stored => {
-                        // Verify each bound image is present in the container storage
-                        let mut r = Vec::with_capacity(queried_images.len());
-                        for image in queried_images {
-                            let resolved = ResolvedBoundImage::from_image(&image).await?;
-                            tracing::debug!("Resolved {}: {}", resolved.image, resolved.digest);
-                            r.push(resolved)
-                        }
-                        BoundImages::Resolved(r)
-                    }
-                    BoundImagesOpt::Pull => {
-                        // No need to resolve the images, we will pull them into the target later
-                        BoundImages::Unresolved(queried_images)
-                    }
-                    BoundImagesOpt::Skip => anyhow::bail!("unreachable error"),
-                }
-            }
-        };
+    async fn from_state(state: &State) -> Result<Self> {
+        Self::from_config(state.config_opts.bound_images, &state.container_root).await
+    }
 
-        Ok(bound_images)
+    async fn from_config(bound_images_opt: BoundImagesOpt, root: &Dir) -> Result<Self> {
+        if bound_images_opt == BoundImagesOpt::Skip {
+            return Ok(BoundImages::Skip);
+        }
+
+        let queried_images = crate::boundimage::query_bound_images(root)?;
+        Self::from_queried(bound_images_opt, queried_images).await
+    }
+
+    async fn from_queried(
+        bound_images_opt: BoundImagesOpt,
+        queried_images: Vec<BoundImage>,
+    ) -> Result<Self> {
+        match bound_images_opt {
+            BoundImagesOpt::Stored => {
+                let mut resolved_images = Vec::with_capacity(queried_images.len());
+                for image in queried_images {
+                    let resolved = ResolvedBoundImage::from_image(&image).await?;
+                    tracing::debug!("Resolved {}: {}", resolved.image, resolved.digest);
+                    resolved_images.push(resolved);
+                }
+                Ok(BoundImages::Resolved(resolved_images))
+            }
+            BoundImagesOpt::Pull => Ok(BoundImages::Unresolved(queried_images)),
+            BoundImagesOpt::Skip => Ok(BoundImages::Skip),
+        }
     }
 }
 
-async fn ostree_install(state: &State, rootfs: &RootSetup, cleanup: Cleanup) -> Result<()> {
+async fn ostree_install(
+    state: &State,
+    rootfs: &RootSetup,
+    cleanup: Cleanup,
+    pre_resolved_bound_images: Option<BoundImages>,
+) -> Result<camino::Utf8PathBuf> {
     // We verify this upfront because it's currently required by bootupd
     let boot_uuid = rootfs
         .get_boot_uuid()?
@@ -2220,14 +2318,17 @@ async fn ostree_install(state: &State, rootfs: &RootSetup, cleanup: Cleanup) -> 
         .ok_or_else(|| anyhow!("No uuid for boot/root"))?;
     tracing::debug!("boot uuid={boot_uuid}");
 
-    let bound_images = BoundImages::from_state(state).await?;
+    let bound_images = match pre_resolved_bound_images {
+        Some(bound_images) => bound_images,
+        None => BoundImages::from_state(state).await?,
+    };
 
     // Initialize the ostree sysroot (repo, stateroot, etc.)
 
-    {
+    let deployment_path = {
         let (sysroot, has_ostree) = initialize_ostree_root(state, rootfs).await?;
 
-        install_with_sysroot(
+        let deployment_path = install_with_sysroot(
             state,
             rootfs,
             &sysroot,
@@ -2250,19 +2351,21 @@ async fn ostree_install(state: &State, rootfs: &RootSetup, cleanup: Cleanup) -> 
 
         // We must drop the sysroot here in order to close any open file
         // descriptors.
+        deployment_path
     };
 
     // Run this on every install as the penultimate step
     install_finalize(&rootfs.physical_root_path).await?;
 
-    Ok(())
+    Ok(deployment_path)
 }
 
 async fn install_to_filesystem_impl(
     state: &State,
     rootfs: &mut RootSetup,
     cleanup: Cleanup,
-) -> Result<()> {
+    pre_resolved_bound_images: Option<BoundImages>,
+) -> Result<Option<camino::Utf8PathBuf>> {
     if matches!(state.selinux_state, SELinuxFinalState::ForceTargetDisabled) {
         rootfs.kargs.extend(&Cmdline::from("selinux=0"));
     }
@@ -2284,7 +2387,7 @@ async fn install_to_filesystem_impl(
         }
     }
 
-    if state.composefs_options.composefs_backend {
+    let deployment_path = if state.composefs_options.composefs_backend {
         let fetch_ref = state.source.composefs_fetch_reference();
         let (manifest, _) = get_container_manifest_and_config(&fetch_ref).await?;
         // A capable filesystem gets a strict provisional repository.  The
@@ -2342,6 +2445,19 @@ async fn install_to_filesystem_impl(
         let allow_missing_verity = requested_relaxed;
         tag_pulled_image(&rootfs.physical_root, &pull_result)?;
 
+        if rootfs.defer_var {
+            // Seeding would have copied the image's labels whatever bootc's
+            // own SELinux state (cp -a): label the directory with the
+            // image's policy the same way.
+            let policy = crate::lsm::new_sepolicy_at(&state.container_root)?;
+            defer_var::mark(
+                &rootfs.physical_root,
+                crate::composefs_consts::SHARED_VAR_PATH.into(),
+                defer_var::Backend::Composefs,
+                policy.as_ref(),
+            )?;
+        }
+
         state.tempdir.create_dir("temp-run")?;
         let temp_run = state.tempdir.open_dir("temp-run")?;
         let storage = Storage::new_composefs_from_state(rootfs, &temp_run)?;
@@ -2384,6 +2500,33 @@ async fn install_to_filesystem_impl(
         )
         .await?;
 
+        // Build the aleph from the image as pulled, so the digest, manifest
+        // and config describe the same image. A source running in a
+        // container gets the pulled manifest's digest in its pullspec.
+        let digest = &pull_result.manifest_digest;
+        let pulled = composefs_ctl::composefs_oci::OciImage::open(&repo, digest, None)
+            .with_context(|| format!("Opening OCI image for manifest {digest}"))?;
+        let config = pulled
+            .config()
+            .ok_or_else(|| anyhow::anyhow!("OCI image {digest} has no config"))?;
+        let mut imgref = state.source.imageref.clone();
+        if state.source.in_host_mountns {
+            imgref.name = crate::utils::digested_pullspec(&imgref.name, &digest.to_string());
+        }
+        let src_imageref = ostree_container::OstreeImageReference {
+            sigverify: ostree_container::SignatureSource::ContainerPolicyAllowInsecure,
+            imgref,
+        };
+        InstallAleph::new(
+            (!state.source.is_temporary()).then_some(&src_imageref),
+            &state.target_imgref,
+            digest,
+            pulled.manifest(),
+            config,
+            &state.selinux_state,
+        )?
+        .write_to(&rootfs.physical_root)?;
+
         // Label composefs objects as /usr so they get usr_t rather than
         // default_t (which has no policy match).
         if let Some(policy) = state.load_policy()? {
@@ -2396,31 +2539,25 @@ async fn install_to_filesystem_impl(
             )
             .context("SELinux labeling of composefs objects")?;
         }
-
         // Ensure the image storage is SELinux-labeled. This must happen
         // after all image pulls are complete.
         storage.ensure_imgstore_labeled()?;
+
+        None
     } else {
-        ostree_install(state, rootfs, cleanup).await?;
+        let deployment_path =
+            ostree_install(state, rootfs, cleanup, pre_resolved_bound_images).await?;
 
         // For s390x, we set zipl as the bootloader
         // this needs to be done after the ostree commit is deployed,
         // as we don't want zipl to run during the initial ostree deployment.
         if cfg!(target_arch = "s390x") {
-            Command::new("ostree")
-                .args([
-                    "config",
-                    "--repo",
-                    "ostree/repo",
-                    "set",
-                    "sysroot.bootloader",
-                    "zipl",
-                ])
-                .cwd_dir(rootfs.physical_root.try_clone()?)
-                .run_capture_stderr()
+            let repo = ostree::Repo::open_at_dir(rootfs.physical_root.as_fd(), "ostree/repo")?;
+            set_repo_config(&repo, &[(REPO_BOOTLOADER, "zipl")])
                 .context("Setting bootloader config to zipl")?;
         }
-    }
+        Some(deployment_path)
+    };
 
     // As the very last step before filesystem finalization, do a full SELinux
     // relabel of the physical root filesystem.  Any files that are already
@@ -2442,7 +2579,7 @@ async fn install_to_filesystem_impl(
         }
     }
 
-    Ok(())
+    Ok(deployment_path)
 }
 
 fn installation_complete() {
@@ -2453,8 +2590,10 @@ fn installation_complete() {
 #[context("Installing to disk")]
 #[cfg(feature = "install-to-disk")]
 pub(crate) async fn install_to_disk(mut opts: InstallToDiskOpts) -> Result<()> {
+    // Only this feature-gated function uses the ID, so import it here.
+    use bootc_utils::journal_ids::INSTALL_DISK_JOURNAL_ID;
+
     // Log the disk installation operation to systemd journal
-    const INSTALL_DISK_JOURNAL_ID: &str = "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2";
     let source_image = opts
         .source_opts
         .source_imgref
@@ -2524,7 +2663,7 @@ pub(crate) async fn install_to_disk(mut opts: InstallToDiskOpts) -> Result<()> {
         (rootfs, loopback_dev)
     };
 
-    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip).await?;
+    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip, None).await?;
 
     // Drop all data about the root except the bits we need to ensure any file descriptors etc. are closed.
     let (root_path, luksdev) = rootfs.into_storage();
@@ -2794,15 +2933,35 @@ pub enum Cleanup {
     TriggerOnNextBoot,
 }
 
+/// Reinstalling over or alongside an existing OS must not defer its live
+/// /var. Checked before anything on the target is changed.
+fn check_defer_var(
+    defer_var: bool,
+    targeting_host_root: bool,
+    is_already_ostree: bool,
+    replace: Option<ReplaceMode>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !defer_var
+            || !(targeting_host_root
+                || is_already_ostree
+                || replace == Some(ReplaceMode::Alongside)),
+        "--defer-var is not supported over an existing ostree system or with --replace=alongside"
+    );
+    Ok(())
+}
+
 /// Implementation of the `bootc install to-filesystem` CLI command.
 #[context("Installing to filesystem")]
 pub(crate) async fn install_to_filesystem(
     opts: InstallToFilesystemOpts,
     targeting_host_root: bool,
     cleanup: Cleanup,
-) -> Result<()> {
+    require_ostree_backend: bool,
+) -> Result<Option<camino::Utf8PathBuf>> {
+    validate_preserve_var_replace(require_ostree_backend, opts.filesystem_opts.replace)?;
+
     // Log the installation operation to systemd journal
-    const INSTALL_FILESYSTEM_JOURNAL_ID: &str = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3";
     let source_image = opts
         .source_opts
         .source_imgref
@@ -2824,21 +2983,8 @@ pub(crate) async fn install_to_filesystem(
     // And the last bit of state here is the fsopts, which we also destructure now.
     let mut fsopts = opts.filesystem_opts;
 
-    // If we're doing an alongside install, automatically set up the host rootfs
-    // mount if it wasn't done already.
-    if targeting_host_root
-        && fsopts.root_path.as_str() == ALONGSIDE_ROOT_MOUNT
-        && !fsopts.root_path.try_exists()?
-    {
-        tracing::debug!("Mounting host / to {ALONGSIDE_ROOT_MOUNT}");
-        std::fs::create_dir(ALONGSIDE_ROOT_MOUNT)?;
-        bootc_mount::bind_mount_from_pidns(
-            bootc_mount::PID1,
-            "/".into(),
-            ALONGSIDE_ROOT_MOUNT.into(),
-            true,
-        )
-        .context("Mounting host / to {ALONGSIDE_ROOT_MOUNT}")?;
+    if targeting_host_root {
+        mount_alongside_root_if_needed(&fsopts.root_path)?;
     }
 
     let target_root_path = fsopts.root_path.clone();
@@ -2876,6 +3022,12 @@ pub(crate) async fn install_to_filesystem(
         );
         fsopts.root_path = possible_physical_root;
     };
+    check_defer_var(
+        fsopts.defer_var,
+        targeting_host_root,
+        is_already_ostree,
+        fsopts.replace,
+    )?;
 
     // Get a file descriptor for the root path
     // It will be /target/sysroot on ostree OS, or will be /target
@@ -2912,6 +3064,21 @@ pub(crate) async fn install_to_filesystem(
     )
     .await?;
 
+    // The image can select the composefs backend during preparation, so check
+    // compatibility after that choice is resolved but before target mutation.
+    validate_migration_backend(
+        require_ostree_backend,
+        state.composefs_options.composefs_backend,
+    )?;
+
+    // Resolve stored bound images before replacement or boot-directory cleanup
+    // can mutate the existing root. Pull mode remains unresolved until deploy.
+    let pre_resolved_bound_images = if targeting_host_root && require_ostree_backend {
+        Some(BoundImages::from_state(&state).await?)
+    } else {
+        None
+    };
+
     // Check to see if this happens to be the real host root
     if !fsopts.acknowledge_destructive {
         warn_on_host_root(&target_rootfs_fd)?;
@@ -2921,8 +3088,10 @@ pub(crate) async fn install_to_filesystem(
         Some(ReplaceMode::Wipe) => {
             let rootfs_fd = rootfs_fd.try_clone()?;
             println!("Wiping contents of root");
-            tokio::task::spawn_blocking(move || remove_all_in_dir_no_xdev(&rootfs_fd, true))
-                .await??;
+            tokio::task::spawn_blocking(move || {
+                wipe_install_target(&rootfs_fd, require_ostree_backend)
+            })
+            .await??;
         }
         Some(ReplaceMode::Alongside) => {
             clean_boot_directories(&target_rootfs_fd, &target_root_path, is_already_ostree)?
@@ -3072,21 +3241,100 @@ pub(crate) async fn install_to_filesystem(
         boot,
         kargs,
         skip_finalize,
+        defer_var: fsopts.defer_var,
     };
 
-    install_to_filesystem_impl(&state, &mut rootfs, cleanup).await?;
+    let deployment_path =
+        install_to_filesystem_impl(&state, &mut rootfs, cleanup, pre_resolved_bound_images).await?;
 
     // Drop all data about the root except the path to ensure any file descriptors etc. are closed.
     drop(rootfs);
 
     installation_complete();
 
+    Ok(deployment_path)
+}
+
+/// Set up the host root mount for the default alongside target if it has not
+/// already been provided by the caller (e.g. with `-v /:/target`).
+fn mount_alongside_root_if_needed(root_path: &Utf8Path) -> Result<()> {
+    if root_path.as_str() == ALONGSIDE_ROOT_MOUNT && !root_path.try_exists()? {
+        tracing::debug!("Mounting host / to {ALONGSIDE_ROOT_MOUNT}");
+        std::fs::create_dir(ALONGSIDE_ROOT_MOUNT)?;
+        bootc_mount::bind_mount_from_pidns(
+            bootc_mount::PID1,
+            "/".into(),
+            ALONGSIDE_ROOT_MOUNT.into(),
+            true,
+        )
+        .context("Mounting host / to {ALONGSIDE_ROOT_MOUNT}")?;
+    }
+    Ok(())
+}
+
+fn validate_migration_backend(require_ostree_backend: bool, composefs_backend: bool) -> Result<()> {
+    anyhow::ensure!(
+        !require_ostree_backend || !composefs_backend,
+        "--preserve-var requires the ostree backend"
+    );
+    Ok(())
+}
+
+/// Resolve skip paths only for preserve-var installs. The loader is deferred
+/// so an unrelated to-existing-root install never validates these options.
+fn resolve_preserve_var_skip(
+    preserve_var: bool,
+    mut cli_skip: Vec<String>,
+    load_config_skip: impl FnOnce() -> Result<Option<Vec<String>>>,
+) -> Result<Vec<String>> {
+    if !preserve_var {
+        return Ok(Vec::new());
+    }
+    if let Some(config_skip) = load_config_skip()? {
+        cli_skip.extend(config_skip);
+    }
+    migrate::validate_exclusions(&cli_skip)
+}
+
+fn validate_preserve_var_replace(preserve_var: bool, replace: Option<ReplaceMode>) -> Result<()> {
+    anyhow::ensure!(
+        !(preserve_var && matches!(replace, Some(ReplaceMode::Wipe))),
+        "--preserve-var cannot be used with --replace=wipe: wiping the target would erase the source /var before it can be copied"
+    );
+    Ok(())
+}
+
+fn wipe_install_target(rootfs: &Dir, preserve_var: bool) -> Result<()> {
+    validate_preserve_var_replace(preserve_var, Some(ReplaceMode::Wipe))?;
+    remove_all_in_dir_no_xdev(rootfs, true)?;
+    Ok(())
+}
+
+/// Resolve the physical sysroot when `root_path` points at an OSTree deployment.
+fn physical_sysroot_path(root_path: &std::path::Path) -> std::path::PathBuf {
+    let possible_sysroot = root_path.join("sysroot");
+    if possible_sysroot.join("ostree").exists() {
+        possible_sysroot
+    } else {
+        root_path.to_owned()
+    }
+}
+
+fn write_destructive_cleanup_marker(root_path: &std::path::Path) -> Result<()> {
+    let physical_root = physical_sysroot_path(root_path);
+    let sysroot = Dir::open_ambient_dir(&physical_root, cap_std::ambient_authority())
+        .with_context(|| format!("Opening physical sysroot {physical_root:?}"))?;
+    tracing::debug!("Writing {DESTRUCTIVE_CLEANUP}");
+    sysroot.atomic_write(DESTRUCTIVE_CLEANUP, b"")?;
     Ok(())
 }
 
 pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) -> Result<()> {
+    // Reject this before configuration loading, mounting, preparation, or any
+    // target changes: a wipe would destroy the running source /var.
+    validate_preserve_var_replace(opts.preserve_var, opts.replace)?;
+
     // Log the existing root installation operation to systemd journal
-    const INSTALL_EXISTING_ROOT_JOURNAL_ID: &str = "7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1";
     let source_image = opts
         .source_opts
         .source_imgref
@@ -3114,11 +3362,38 @@ pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) ->
         false => Cleanup::Skip,
     };
 
-    let opts = InstallToFilesystemOpts {
+    let preserve_var = opts.preserve_var;
+    let defer_cleanup = opts.cleanup && preserve_var;
+    let root_path = std::path::PathBuf::from(opts.root_path.as_str());
+    let preserve_var_skip =
+        resolve_preserve_var_skip(preserve_var, opts.preserve_var_skip, || {
+            Ok(config::load_config()?.and_then(|config| config.preserve_var_skip))
+        })?;
+    let require_ostree_backend = preserve_var;
+    validate_migration_backend(
+        require_ostree_backend,
+        opts.composefs_opts.composefs_backend,
+    )?;
+
+    // Inspect source /var before installation can remove or replace the old
+    // system's bootable state. The actual copy runs afterward and can still
+    // fail, for example from concurrent changes or insufficient space.
+    let var_migration = if preserve_var {
+        mount_alongside_root_if_needed(&opts.root_path)?;
+        Some(migrate::VarMigrationPlan::prepare(
+            &root_path.join("var"),
+            &preserve_var_skip,
+        )?)
+    } else {
+        None
+    };
+
+    let fs_opts = InstallToFilesystemOpts {
         filesystem_opts: InstallTargetFilesystemOpts {
             root_path: opts.root_path,
             root_mount_spec: None,
             boot_mount_spec: None,
+            defer_var: false,
             replace: opts.replace,
             skip_finalize: true,
             acknowledge_destructive: opts.acknowledge_destructive,
@@ -3129,7 +3404,42 @@ pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) ->
         composefs_opts: opts.composefs_opts,
     };
 
-    install_to_filesystem(opts, true, cleanup).await
+    let deployment_path = install_to_filesystem(
+        fs_opts,
+        true,
+        if defer_cleanup {
+            Cleanup::Skip
+        } else {
+            cleanup
+        },
+        require_ostree_backend,
+    )
+    .await?;
+
+    if let Some(var_migration) = var_migration {
+        println!();
+        println!("Preserving /var...");
+        let deployment_path = deployment_path
+            .as_ref()
+            .context("Install did not produce an ostree deployment")?;
+        let physical_root = physical_sysroot_path(&root_path);
+        let deploy_dir = physical_root.join(deployment_path);
+        let new_var = migrate::deployment_var_path(&deploy_dir)?;
+        let sysroot = Dir::open_ambient_dir(&physical_root, cap_std::ambient_authority())
+            .with_context(|| format!("Opening physical sysroot {physical_root:?}"))?;
+        let deployment_dir = sysroot
+            .open_dir(deployment_path)
+            .with_context(|| format!("Opening installed deployment {deployment_path:?}"))?;
+        let target_policy = crate::lsm::new_sepolicy_at(&deployment_dir)?;
+        migrate::preserve_var(&var_migration, &new_var, target_policy.as_ref())
+            .context("Post-install /var preservation")?;
+    }
+
+    if defer_cleanup {
+        write_destructive_cleanup_marker(&root_path)?;
+    }
+
+    Ok(())
 }
 
 /// Read the /boot entry from /etc/fstab, if it exists
@@ -3276,8 +3586,6 @@ pub(crate) async fn install_reset(opts: InstallResetOpts) -> Result<()> {
 /// Implementation of `bootc install finalize`.
 pub(crate) async fn install_finalize(target: &Utf8Path) -> Result<()> {
     // Log the installation finalization operation to systemd journal
-    const INSTALL_FINALIZE_JOURNAL_ID: &str = "6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0";
-
     tracing::info!(
         message_id = INSTALL_FINALIZE_JOURNAL_ID,
         bootc.target_path = target.as_str(),
@@ -3311,6 +3619,7 @@ pub(crate) async fn install_finalize(target: &Utf8Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn test_have_selinux_from_repo() -> Result<()> {
@@ -3354,6 +3663,30 @@ mod tests {
             assert_eq!(result, expected.map_err(str::to_owned), "{commits:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_check_defer_var() {
+        use ReplaceMode::*;
+        // (defer, host root, already ostree, replace, allowed)
+        let cases = [
+            (false, true, true, Some(Alongside), true),
+            (true, false, false, None, true),
+            (true, false, false, Some(Wipe), true),
+            (true, false, false, Some(Alongside), false),
+            (true, false, true, None, false),
+            (true, true, false, None, false),
+        ];
+        for (defer, host_root, ostree, replace, allowed) in cases {
+            let r = check_defer_var(defer, host_root, ostree, replace);
+            assert_eq!(
+                r.err().map(|e| e.to_string()),
+                (!allowed).then(|| "--defer-var is not supported over an existing ostree \
+                     system or with --replace=alongside"
+                    .to_owned()),
+                "{defer} {host_root} {ostree} {replace:?}"
+            );
+        }
     }
 
     #[test]
@@ -3703,6 +4036,251 @@ UUID=boot-uuid /boot ext4 defaults 0 0
         assert!(!result.contains("debug"));
         assert!(result.contains("foo=baz"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_migration_backend_compatibility() {
+        let cases = [
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ];
+        for (require_ostree_backend, composefs_backend, valid) in cases {
+            assert_eq!(
+                validate_migration_backend(require_ostree_backend, composefs_backend).is_ok(),
+                valid,
+                "require_ostree_backend={require_ostree_backend}, composefs_backend={composefs_backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserve_var_requires_experimental_and_skip_requires_preserve_var() {
+        assert!(InstallToExistingRootOpts::try_parse_from(["bootc"]).is_ok());
+        assert!(
+            InstallToExistingRootOpts::try_parse_from(["bootc", "--preserve-var-skip", "lib/rpm"])
+                .is_err()
+        );
+        assert!(InstallToExistingRootOpts::try_parse_from(["bootc", "--preserve-var"]).is_err());
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--preserve-var",
+                "--experimental"
+            ])
+            .is_ok()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--preserve-var",
+                "--preserve-var-skip",
+                "lib/rpm"
+            ])
+            .is_err()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--experimental",
+                "--preserve-var-skip",
+                "lib/rpm"
+            ])
+            .is_err()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--experimental",
+                "--preserve-var",
+                "--preserve-var-skip",
+                "lib/rpm"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn preserve_var_skip_config_is_ignored_unless_preserving_var() -> Result<()> {
+        let mut config_loaded = false;
+        let ordinary = resolve_preserve_var_skip(false, Vec::new(), || {
+            config_loaded = true;
+            Ok(Some(vec!["../invalid".to_string()]))
+        })?;
+        assert!(ordinary.is_empty());
+        assert!(
+            !config_loaded,
+            "ordinary installs must not load skip config"
+        );
+
+        let error = resolve_preserve_var_skip(true, Vec::new(), || {
+            Ok(Some(vec!["../invalid".to_string()]))
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("invalid /var exclusion"));
+
+        assert_eq!(
+            resolve_preserve_var_skip(true, vec!["lib/cli".to_string()], || {
+                Ok(Some(vec!["lib/config".to_string()]))
+            })?,
+            ["lib/cli", "lib/config"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_var_rejects_wipe_before_target_contents_can_be_removed() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let sentinel = target.path().join("var/state.db");
+        std::fs::create_dir_all(sentinel.parent().unwrap())?;
+        std::fs::write(&sentinel, b"must remain untouched")?;
+
+        let rootfs = Dir::open_ambient_dir(target.path(), cap_std::ambient_authority())?;
+        let error = wipe_install_target(&rootfs, true).unwrap_err();
+
+        assert!(error.to_string().contains("--preserve-var"));
+        assert_eq!(std::fs::read(&sentinel)?, b"must remain untouched");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bound_images_pull_mode_stays_unresolved() {
+        let queried_images = vec![BoundImage {
+            image: "quay.io/example/app:latest".to_string(),
+            auth_file: None,
+        }];
+
+        let bound_images = BoundImages::from_queried(BoundImagesOpt::Pull, queried_images)
+            .await
+            .unwrap();
+        let BoundImages::Unresolved(images) = bound_images else {
+            panic!("pull mode should defer bound image resolution until deployment");
+        };
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].image, "quay.io/example/app:latest");
+    }
+
+    #[tokio::test]
+    async fn test_bound_images_skip_does_not_query_malformed_directory() -> Result<()> {
+        let root = cap_std_ext::cap_tempfile::TempDir::new(cap_std::ambient_authority())?;
+        root.create_dir_all(crate::boundimage::BOUND_IMAGE_DIR)?;
+        root.write(
+            format!("{}/broken.image", crate::boundimage::BOUND_IMAGE_DIR),
+            b"not a symlink or valid bound-image file",
+        )?;
+
+        let bound_images = BoundImages::from_config(BoundImagesOpt::Skip, &root).await?;
+        assert!(matches!(bound_images, BoundImages::Skip));
+        Ok(())
+    }
+
+    #[test]
+    fn test_destructive_cleanup_marker_uses_physical_sysroot() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let deployment_root = td.path();
+        let physical_sysroot = deployment_root.join("sysroot");
+        std::fs::create_dir_all(deployment_root.join("etc"))?;
+        std::fs::create_dir_all(physical_sysroot.join("ostree"))?;
+        std::fs::create_dir_all(physical_sysroot.join("etc"))?;
+
+        write_destructive_cleanup_marker(deployment_root)?;
+
+        assert!(physical_sysroot.join(DESTRUCTIVE_CLEANUP).is_file());
+        assert!(!deployment_root.join(DESTRUCTIVE_CLEANUP).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_destructive_cleanup_marker_uses_root_without_nested_sysroot() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path();
+        std::fs::create_dir_all(root.join("etc"))?;
+
+        write_destructive_cleanup_marker(root)?;
+
+        assert!(root.join(DESTRUCTIVE_CLEANUP).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_install_kargs() {
+        let root = Cmdline::from("root=UUID=abc rw");
+        let kargsd = Cmdline::from("kd=1 other=2");
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // (config kargs, config karg-deletes, --karg-delete, --karg, expected)
+        let cases: &[(&[&str], &[&str], &[&str], &[&str], &str)] = &[
+            (&[], &[], &[], &[], "root=UUID=abc rw kd=1 other=2"),
+            (
+                &["cfg=1"],
+                &[],
+                &[],
+                &[],
+                "root=UUID=abc rw cfg=1 kd=1 other=2",
+            ),
+            // Deletes apply to config kargs and kargs.d alike
+            (
+                &["cfg=1"],
+                &["kd=1"],
+                &["cfg"],
+                &[],
+                "root=UUID=abc rw other=2",
+            ),
+            // A karg deleted from kargs.d can be set again on the CLI
+            (
+                &[],
+                &[],
+                &["kd"],
+                &["kd=3"],
+                "root=UUID=abc rw other=2 kd=3",
+            ),
+        ];
+
+        for (cfg_kargs, cfg_deletes, cli_deletes, cli_kargs, expected) in cases {
+            let config = config::InstallConfiguration {
+                kargs: Some(strings(cfg_kargs)),
+                karg_deletes: Some(strings(cfg_deletes)),
+                ..Default::default()
+            };
+            let cli_deletes = strings(cli_deletes);
+            let cli_kargs = cli_kargs
+                .iter()
+                .map(|k| Cmdline::from(k.to_string()))
+                .collect::<Vec<_>>();
+            let kargs = merge_install_kargs(
+                &root,
+                Some(&config),
+                &kargsd,
+                Some(cli_deletes.as_slice()),
+                Some(cli_kargs.as_slice()),
+            );
+            assert_eq!(kargs.to_string(), *expected);
+        }
+
+        // No install config and no CLI options
+        let kargs = merge_install_kargs(&root, None, &kargsd, None, None);
+        assert_eq!(kargs.to_string(), "root=UUID=abc rw kd=1 other=2");
+    }
+
+    #[test]
+    fn test_set_repo_config() -> Result<()> {
+        let td = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
+        let repo =
+            ostree::Repo::create_at_dir(td.as_fd(), "repo", ostree::RepoMode::BareUser, None)?;
+
+        set_repo_config(&repo, DEFAULT_REPO_CONFIG)?;
+        set_repo_config(&repo, &[(REPO_BOOTLOADER, "aboot")])?;
+        assert!(set_repo_config(&repo, &[("nosection", "value")]).is_err());
+
+        // Both the open repository and the file on disk have the new values
+        let reopened = ostree::Repo::open_at_dir(td.as_fd(), "repo")?;
+        for repo in [repo, reopened] {
+            let config = repo.copy_config();
+            assert_eq!(config.string("sysroot", "bootloader")?, "aboot");
+            assert_eq!(config.string("sysroot", "readonly")?, "true");
+        }
         Ok(())
     }
 }

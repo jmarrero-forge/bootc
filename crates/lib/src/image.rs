@@ -15,6 +15,7 @@
 
 use anyhow::{Context, Result, bail};
 use bootc_utils::CommandRunExt;
+use bootc_utils::journal_ids::{BACKEND_COMPOSEFS, BACKEND_OSTREE, SET_UNIFIED_JOURNAL_ID};
 use cap_std_ext::cap_std::{self, fs::Dir};
 use clap::ValueEnum;
 use comfy_table::{Table, presets::NOTHING};
@@ -296,8 +297,6 @@ async fn set_unified_composefs(
 ) -> Result<()> {
     use crate::bootc_composefs::status::get_composefs_status;
 
-    const SET_UNIFIED_CFS_JOURNAL_ID: &str = "2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e";
-
     let host = get_composefs_status(storage, booted_cfs)
         .await
         .context("Getting composefs deployment status")?;
@@ -309,7 +308,8 @@ async fn set_unified_composefs(
         .ok_or_else(|| anyhow::anyhow!("No image source specified for booted deployment"))?;
 
     tracing::info!(
-        message_id = SET_UNIFIED_CFS_JOURNAL_ID,
+        message_id = SET_UNIFIED_JOURNAL_ID,
+        bootc.backend = BACKEND_COMPOSEFS,
         bootc.image.reference = &imgref.image,
         bootc.image.transport = &imgref.transport,
         "Pulling booted image into bootc containers-storage for unified storage: {}",
@@ -323,7 +323,8 @@ async fn set_unified_composefs(
     if imgstore.exists(&img_transport).await? {
         println!("Image {} is already in bootc storage.", imgref.image);
         tracing::info!(
-            message_id = SET_UNIFIED_CFS_JOURNAL_ID,
+            message_id = SET_UNIFIED_JOURNAL_ID,
+            bootc.backend = BACKEND_COMPOSEFS,
             bootc.status = "already_unified",
             "Image already present in bootc containers-storage",
         );
@@ -367,7 +368,8 @@ async fn set_unified_composefs(
     }
 
     tracing::info!(
-        message_id = SET_UNIFIED_CFS_JOURNAL_ID,
+        message_id = SET_UNIFIED_JOURNAL_ID,
+        bootc.backend = BACKEND_COMPOSEFS,
         bootc.status = "set_unified_complete",
         "Unified storage set. Future upgrade/switch will use zero-copy path automatically.",
     );
@@ -406,9 +408,9 @@ pub(crate) async fn set_unified(sysroot: &crate::store::Storage) -> Result<()> {
     // Pull the image from its original source into bootc storage using LBI machinery
     let imgstore = sysroot.get_ensure_imgstore()?;
 
-    const SET_UNIFIED_JOURNAL_ID: &str = "1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d";
     tracing::info!(
         message_id = SET_UNIFIED_JOURNAL_ID,
+        bootc.backend = BACKEND_OSTREE,
         bootc.image.reference = &imgref_display.image,
         bootc.image.transport = &imgref_display.transport,
         "Re-pulling booted image into bootc storage via unified path: {}",
@@ -530,6 +532,7 @@ pub(crate) async fn set_unified(sysroot: &crate::store::Storage) -> Result<()> {
 
     tracing::info!(
         message_id = SET_UNIFIED_JOURNAL_ID,
+        bootc.backend = BACKEND_OSTREE,
         bootc.status = "set_unified_complete",
         "Unified storage set for current image. Future upgrade/switch will use it automatically."
     );

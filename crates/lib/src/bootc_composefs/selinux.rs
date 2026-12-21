@@ -1,13 +1,18 @@
 use anyhow::{Context, Result};
-use bootc_initramfs_setup::mount_composefs_image;
+use bootc_initramfs_setup::{MountType, get_etc_mount_type, mount_composefs_image};
 use bootc_mount::tempmount::TempMount;
+use bootc_utils::{BindMode, ChrootCmd};
+use camino::Utf8Path;
 use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
 use cap_std_ext::dirext::CapStdExtDirExt;
 use fn_error_context::context;
 
 use crate::bootc_composefs::status::ComposefsCmdline;
+use crate::composefs_consts::STATE_DIR_ABS;
 use crate::lsm::selinux_enabled;
-use crate::store::Storage;
+use crate::spec::BootEntryComposefs;
+use crate::store::{BootedComposefs, Storage};
+use crate::utils::have_executable_in_root;
 
 const SELINUX_CONFIG_PATH: &str = "etc/selinux/config";
 const SELINUX_TYPE: &str = "SELINUXTYPE=";
@@ -144,6 +149,127 @@ pub(crate) fn are_selinux_policies_compatible(
     }
 
     Ok(sl_policy_match)
+}
+
+/// libsemanage stages each transaction in a tmp directory under the policy
+/// store `etc/selinux/<SELINUXTYPE>/tmp`. A leftover `tmp` from an interrupted
+/// transaction makes the next `semodule` run fail, so remove it from the staged
+/// store before rebuilding
+fn prune_stale_semanage_state(etc: &Dir) -> Result<()> {
+    let Some(config) = etc.read_to_string_optional("selinux/config")? else {
+        return Ok(());
+    };
+
+    let Some(policy_type) = config
+        .lines()
+        .find_map(|l| l.strip_prefix(SELINUX_TYPE))
+        .map(str::trim)
+    else {
+        tracing::debug!("No SELINUXTYPE in selinux config; skipping tmp prune");
+        return Ok(());
+    };
+
+    let tmp_dir = format!("selinux/{policy_type}/tmp");
+    if etc.exists(&tmp_dir) {
+        tracing::info!("Pruning stale semanage transaction dir {tmp_dir}");
+        etc.remove_dir_all(&tmp_dir)
+            .with_context(|| format!("Removing {tmp_dir}"))?;
+    }
+
+    Ok(())
+}
+
+#[context("Finalizing SeLinux Policy")]
+pub(crate) fn finalize_selinux_policy(
+    storage: &Storage,
+    booted_cfs: &BootedComposefs,
+    staged_depl: &BootEntryComposefs,
+) -> Result<()> {
+    if !selinux_enabled() {
+        tracing::debug!("SeLinux not enabled. Skipping selinux policy rebuild");
+        return Ok(());
+    }
+
+    let sysroot_fd = storage.physical_root.reopen_as_ownedfd()?;
+
+    let composefs_fd = mount_composefs_image(
+        &sysroot_fd,
+        &staged_depl.verity,
+        booted_cfs.cmdline.allow_missing_fsverity,
+    )?;
+
+    let mounted_staged_depl = TempMount::mount_fd(&composefs_fd)?;
+
+    let staged_state = Utf8Path::new(STATE_DIR_ABS).join(&staged_depl.verity);
+    let staged_etc = staged_state.join("etc");
+    let staged_var = staged_state.join("var");
+
+    // Check if /etc is NOT going to be a bind mount, i.e. it's going to be
+    // either a transient mount or a ro mount. In both of the cases recomputing
+    // selinux policy doesn't make sense as the new-etc won't be mounted anyway
+    let etc_bind_src = match get_etc_mount_type(&mounted_staged_depl.fd)? {
+        mt @ (MountType::None | MountType::Transient | MountType::Overlay) => {
+            tracing::info!(
+                "Mount type for staged etc is {mt:?}. Skipping selinux policy finalization"
+            );
+            return Ok(());
+        }
+        MountType::Bind => &staged_etc,
+    };
+
+    // Prune stale libsemanage transaction state the /etc merge may have carried
+    // into the staged store, so the refresh below doesn't fail on it
+    let state_dir = Dir::open_ambient_dir(staged_state, ambient_authority())?;
+
+    if !state_dir.exists(SELINUX_CONFIG_PATH) {
+        tracing::debug!("No SeLinux config found in merged etc. Skipping selinux policy rebuild");
+        return Ok(());
+    }
+
+    // Check if we have semodule
+    if !have_executable_in_root(&mounted_staged_depl.fd, "semodule")? {
+        tracing::debug!(
+            "No semodule in deployment {}, skipping policy rebuild",
+            staged_depl.verity
+        );
+        return Ok(());
+    }
+
+    let staged_etc_dir = Dir::open_ambient_dir(etc_bind_src.as_std_path(), ambient_authority())?;
+
+    // This is best effort so we don't throw an error here if we fail
+    if let Err(e) = prune_stale_semanage_state(&staged_etc_dir) {
+        tracing::warn!("Failed to prune stale semanage state: {e:#}");
+    };
+
+    let utf8_chroot_path = Utf8Path::from_path(mounted_staged_depl.dir.path())
+        .ok_or_else(|| anyhow::anyhow!("Composefs mount point is not a valid UTF-8 path"))?;
+
+    let chroot_cmd = || {
+        ChrootCmd::new(utf8_chroot_path)
+            .bind(etc_bind_src, &"/etc", BindMode::Default)
+            .bind(&staged_var, &"/var", BindMode::Default)
+            .set_default_path()
+    };
+
+    let help = chroot_cmd()
+        .run_get_string(["semodule", "--help"])
+        .context("Running semodule --help")?;
+
+    // --rebuild-if-modules-changed is deprecated so we use --refresh
+    if !help.contains("--refresh") {
+        tracing::info!("semodule does not support '--refresh', skipping policy rebuild");
+        return Ok(());
+    }
+
+    tracing::info!("Refreshing SELinux policy");
+
+    let start = std::time::Instant::now();
+    chroot_cmd().run(["semodule", "-N", "--refresh"])?;
+
+    tracing::info!("Refreshed SELinux policy in {:?}", start.elapsed());
+
+    Ok(())
 }
 
 #[cfg(test)]

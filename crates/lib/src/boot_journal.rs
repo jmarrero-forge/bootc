@@ -11,20 +11,18 @@
 //! composefs repository, through [`Storage::open_booted_composefs_readonly`].
 //!
 //! The entry is written with [`libsystemd::logging::journal_send`] rather
-//! than `tracing`, because the tracing journald layer prefixes every custom
-//! field with `F_`. Writing directly gives a standard `MESSAGE_ID` field that
-//! `journalctl MESSAGE_ID=...` matches.
+//! than `tracing`, which would add `TARGET`, `CODE_FILE` and `CODE_LINE`. The
+//! entry then has exactly the fields that `bootc-log-boot.service(5)`
+//! documents, and the unit tests check that list.
 
 use anyhow::{Context, Result};
+use bootc_utils::journal_ids::{BACKEND_COMPOSEFS, BOOT_JOURNAL_ID};
 use fn_error_context::context;
 
 use crate::bootc_composefs::state::read_origin;
 use crate::bootc_composefs::status::{composefs_booted, image_status_from_origin};
 use crate::spec::ImageStatus;
 use crate::store::Storage;
-
-/// Journal `MESSAGE_ID` for the record of the booted image.
-pub(crate) const BOOT_JOURNAL_ID: &str = "66797517e29842bfa048064146ec92c2";
 
 /// Build the human-readable message and the structured journal fields that
 /// describe a booted deployment.
@@ -82,7 +80,7 @@ pub(crate) fn log_boot() -> Result<()> {
         .with_context(|| format!("No origin file for deployment {digest}"))?;
     let image = image_status_from_origin(&storage, &origin, digest)?;
 
-    let (msg, fields) = boot_record("composefs", digest, image.as_ref());
+    let (msg, fields) = boot_record(BACKEND_COMPOSEFS, digest, image.as_ref());
     libsystemd::logging::journal_send(
         libsystemd::logging::Priority::Info,
         &msg,
@@ -112,6 +110,7 @@ mod tests {
             }),
             image_digest: "sha256:0123".into(),
             architecture: "amd64".into(),
+            labels: Default::default(),
         }
     }
 
