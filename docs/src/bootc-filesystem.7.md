@@ -165,6 +165,45 @@ mount points (whether network or `tmpfs`).  There is exactly one `/var`.  If it 
 not a distinct partition, then it is automatically made a bind from
 `/ostree/deploy/$stateroot/var` and shared across "deployments" (bootloader entries).
 
+With the ostree backend, `/var` is always a mount (a bind or a partition) made
+after the initrd, so any filesystem the initrd mounts under `/var` is hidden once the real root mounts
+`/var` over it. systemd still considers the hidden mount unit active, so ordering
+drop-ins do not help. For example, with `nfs-utils` installed, the `nfs` module
+of dracut before version 110 mounts `rpc_pipefs` at `/var/lib/nfs/rpc_pipefs` on
+every boot, and `rpc-gssd` then fails with "the rpc_pipefs directory is empty!".
+This happens with or without a separate `/var` partition.
+
+If your image rebuilds its initramfs, the simplest fix is to omit the `nfs` dracut
+module (e.g. `omit_dracutmodules+=" nfs "` in a file in `/usr/lib/dracut/dracut.conf.d/`);
+bootc hosts do not boot from NFS. Otherwise, mount `rpc_pipefs` again after `/var`
+with a unit such as this `rpc-pipefs-remount.service` (keep the `%%`, since a
+single `%` is a specifier in unit files):
+
+```ini
+[Unit]
+Description=Mount rpc_pipefs again after /var is mounted
+RequiresMountsFor=/var/lib/nfs
+After=rpc_pipefs.target
+Before=rpc-gssd.service nfs-idmapd.service nfsdcld.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'test "$(stat -f -c %%T /var/lib/nfs/rpc_pipefs)" = rpc_pipefs || mount -t rpc_pipefs sunrpc /var/lib/nfs/rpc_pipefs'
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```dockerfile
+COPY rpc-pipefs-remount.service /usr/lib/systemd/system/
+RUN systemctl enable rpc-pipefs-remount.service
+```
+
+Either workaround can be dropped once the base image's dracut includes dracut-ng
+commit bf29f4b79a ("fix(nfs): do not execute logic in nfs hooks if netroot is
+not nfs"), first released in dracut-ng 110.
+
 You may include content in `/var` in your image - and reference base images may
 have a few basic directories such as `/var/tmp` (in order to ease use in container
 builds).
