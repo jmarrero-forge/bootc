@@ -2176,7 +2176,7 @@ async fn install_with_sysroot(
     // the aleph state (see below).
     let (deployment, aleph) = install_container(state, rootfs, ostree, storage, has_ostree).await?;
     // Write the aleph data that captures the system state at the time of provisioning for aid in future debugging.
-    aleph.write_to(&rootfs.physical_root)?;
+    aleph.write_to(&rootfs.physical_root, state.load_policy()?.as_ref())?;
 
     let deployment_path = ostree.deployment_dirpath(&deployment);
 
@@ -2487,7 +2487,7 @@ async fn install_to_filesystem_impl(
             config,
             &state.selinux_state,
         )?
-        .write_to(&rootfs.physical_root)?;
+        .write_to(&rootfs.physical_root, state.load_policy()?.as_ref())?;
 
         // Label composefs objects as /usr so they get usr_t rather than
         // default_t (which has no policy match).

@@ -2,15 +2,17 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result};
 use canon_json::CanonJsonSerialize as _;
-use cap_std_ext::{cap_std::fs::Dir, dirext::CapStdExtDirExt as _};
+use cap_std_ext::cap_std::fs::Dir;
 use fn_error_context::context;
-use ostree_ext::{container as ostree_container, oci_spec};
+use ostree_ext::{container as ostree_container, oci_spec, ostree};
 use serde::Serialize;
 
 use super::SELinuxFinalState;
 
 /// Path to initially deployed version information
 pub(crate) const BOOTC_ALEPH_PATH: &str = ".bootc-aleph.json";
+/// The aleph file's mode, as it had from the default umask
+const ALEPH_MODE: u32 = 0o644;
 
 /// The "aleph" version information is injected into /root/.bootc-aleph.json
 /// and contains the image ID that was initially used to install.  This can
@@ -73,11 +75,18 @@ impl InstallAleph {
         Ok(r)
     }
 
-    /// Serialize to a file in the target root.
-    pub(crate) fn write_to(&self, root: &Dir) -> Result<()> {
-        root.atomic_replace_with(BOOTC_ALEPH_PATH, |f| {
-            anyhow::Ok(self.to_canon_json_writer(f)?)
-        })
+    /// Serialize to a file in the target's physical root, labeled from
+    /// `sepolicy` as `/.bootc-aleph.json`. Without an explicit label, an
+    /// install with SELinux enabled would give it its directory's label,
+    /// which the final relabel keeps because it's a label.
+    pub(crate) fn write_to(&self, root: &Dir, sepolicy: Option<&ostree::SePolicy>) -> Result<()> {
+        crate::lsm::atomic_replace_labeled(
+            root,
+            BOOTC_ALEPH_PATH,
+            ALEPH_MODE.into(),
+            sepolicy,
+            |f| anyhow::Ok(self.to_canon_json_writer(f)?),
+        )
         .context("Writing aleph version")
     }
 }
