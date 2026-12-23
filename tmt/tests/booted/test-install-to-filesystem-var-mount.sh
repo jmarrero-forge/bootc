@@ -40,6 +40,18 @@ RUN mkdir -p /var/lib/bootc-var-test/child && \
     ln -s seed /var/lib/bootc-var-test/child/symlink && \
     chmod 0750 /var/lib/bootc-var-test/child && \
     chown 1001:1002 /var/lib/bootc-var-test/child
+# Set it to have setup-root leave /var to the fstab on composefs. setup-root
+# reads its configuration in the initramfs, so regenerate that too. Only a
+# BLS image has its initramfs here; a UKI image's is inside the UKI, and the
+# kernel stage below regenerates it before the UKI is built.
+ARG var_mount_none=
+RUN if [ -n "$var_mount_none" ]; then \
+        printf '[var]\nmount = "none"\n' >> /usr/lib/composefs/setup-root-conf.toml && \
+        kver=$(bootc container inspect --rootfs / --json | jq -r '.kernel.version') && \
+        if [ -e /usr/lib/modules/$kver/initramfs.img ]; then \
+            dracut -f /usr/lib/modules/$kver/initramfs.img $kver; \
+        fi; \
+    fi
 EOF
 
 is_composefs=$(bootc status --json | jq '.status.booted.composefs')
@@ -56,9 +68,14 @@ if [[ $is_composefs != "null" && $boot_type == "uki" ]]; then
 
     cat >> /tmp/Containerfile.drop-lbis <<-EOF
 FROM base as kernel
+ARG var_mount_none=
 RUN <<-RUNEOF
     kver=\$(bootc container inspect --rootfs / --json | jq -r '.kernel.version')
     bootc internals uki extract /boot/EFI/Linux/\$kver.efi /boot
+    # Put base's [var] mount = "none" into the initramfs that gets sealed
+    if [ -n "\$var_mount_none" ]; then
+        dracut -f /boot/\$kver/initramfs.img \$kver
+    fi
 RUNEOF
 
 FROM base as base-final
@@ -204,14 +221,15 @@ if [[ $is_composefs != "null" ]]; then
 fi
 
 run_install() {
-    # Run bootc install to-filesystem from within the container image under test
+    # Run bootc install to-filesystem from within the container image under
+    # test, or INSTALL_IMAGE
     podman run \
         --rm --privileged \
         -v /var/mnt/target:/target \
         -v /dev:/dev \
         --pid=host \
         --security-opt label=type:unconfined_t \
-        "$TARGET_IMAGE" \
+        "${INSTALL_IMAGE:-$TARGET_IMAGE}" \
         bootc install to-filesystem \
             "${COMPOSEFS_BACKEND_PARAMS[@]}" \
             "${KARGS[@]}" \
@@ -337,6 +355,81 @@ test "$(cat "$seeded_var/lib/bootc-var-test/parent")" = 'parent seed'
 if selinuxenabled; then
     test "$(stat -c '%C' "$child/seed")" = \
         "$(matchpathcon -n /var/lib/bootc-var-test/child/seed)"
+fi
+
+if [[ $is_composefs != "null" ]]; then
+    echo "--initialize-var-mounts for an image with [var] mount = \"none\""
+    # setup-root bind-mounts the state directory's var over /var, so a /var
+    # filesystem is filled but not used, unless the image sets [var] mount =
+    # "none" for the fstab entry of /var to be used instead. This VM can't
+    # boot the target (a loop device), so check what it would boot with.
+
+    # Print the setup-root configuration in each initramfs the target boots,
+    # each after a "== FILE" line: the UKIs' embedded ones, or the BLS
+    # entries' initrd files. Fails if there is none.
+    installed_setup_root_confs() {
+        local f files
+        if [[ $boot_type == uki ]]; then
+            mapfile -t files < <(find /var/mnt/target/boot -path '*/EFI/Linux/*.efi' ! -name '*.addon.efi' -type f)
+        else
+            mapfile -t files < <(find /var/mnt/target/boot -name initrd -type f)
+        fi
+        test "${#files[@]}" -gt 0
+        for f in "${files[@]}"; do
+            echo "== $f"
+            if [[ $boot_type == uki ]]; then
+                rm -rf /var/tmp/uki
+                bootc internals uki extract "$f" /var/tmp/uki
+                f=$(echo /var/tmp/uki/*/initramfs.img)
+            fi
+            lsinitrd -f usr/lib/composefs/setup-root-conf.toml "$f"
+        done > /var/tmp/setup-root-confs
+        cat /var/tmp/setup-root-confs
+    }
+    # Control: the last installation, from the image without the setting,
+    # boots no initramfs that has it
+    installed_setup_root_confs
+    test "$(grep -cx 'mount = "none"' /var/tmp/setup-root-confs)" = 0
+
+    # Install the image with the setting, with /var and the nested volume
+    # mounted. Every initramfs the target boots has the setting.
+    podman build --build-arg var_mount_none=1 -t "$TARGET_IMAGE-var-none" \
+        -f /tmp/Containerfile.drop-lbis
+    remount_fresh
+    INSTALL_IMAGE=$TARGET_IMAGE-var-none run_install --initialize-var-mounts
+    installed_setup_root_confs
+    test "$(grep -cx 'mount = "none"' /var/tmp/setup-root-confs)" = \
+        "$(grep -c '^== ' /var/tmp/setup-root-confs)"
+
+    # The /var volume and the nested one hold their parts of the image's
+    # /var: the hardlink within the nested volume stays one inode, and the
+    # name on the /var volume linked to it gets a copy
+    test "$(cat /var/mnt/target/var/lib/bootc-var-test/parent)" = 'parent seed'
+    test "$(cat "$child/seed")" = 'child seed'
+    test "$(stat -c %i "$child/seed")" = "$(stat -c %i "$child/hardlink")"
+    test "$(cat /var/mnt/target/var/lib/bootc-var-test/crosslink)" = 'child seed'
+    check_unlabeled_path /var/mnt/target/var
+    # The nested filesystem's content is on it, not hidden on the /var one,
+    # and both its root and the mountpoint under it have the image's
+    # directory metadata
+    check_child_dir
+    umount "$child"
+    test -z "$(ls -A "$child")"
+    check_child_dir
+    mount /dev/BL/child02 "$child"
+    # Nothing on the volumes has a label other than the policy's: what
+    # restorecon -n would find to relabel at boot, with paths taken relative
+    # to the target
+    if selinuxenabled; then
+        policy=$(. /etc/selinux/config && echo "$SELINUXTYPE")
+        relabel=$(setfiles -n -v -r /var/mnt/target \
+            "/etc/selinux/$policy/contexts/files/file_contexts" /var/mnt/target/var 2>&1)
+        test -z "$relabel" || { echo "$relabel"; exit 1; }
+    fi
+    # The state directory still has the image's /var, hidden by the volume
+    test "$(cat "$seeded_var/lib/bootc-var-test/parent")" = 'parent seed'
+else
+    echo "Skipping the [var] mount = \"none\" case: setup-root-conf.toml is composefs-only"
 fi
 
 echo "Installation to-filesystem with separate /var mount succeeded!"
