@@ -144,22 +144,25 @@ mkfs.ext4 -F /dev/BL/root02
 ROOT_UUID=$(blkid -s UUID -o value /dev/BL/root02)
 BOOT_UUID=$(blkid -s UUID -o value "$BOOT_PART")
 
-# Mount the partitions
-mkdir -p /var/mnt/target
-mount /dev/BL/root02 /var/mnt/target
-mkdir -p /var/mnt/target/boot
-mount "$BOOT_PART" /var/mnt/target/boot
-mkdir -p /var/mnt/target/boot/efi
-mount "$EFI_PART" /var/mnt/target/boot/efi
+# Mount the partitions, with /var as a separate partition
+mount_target() {
+    mkdir -p /var/mnt/target
+    mount /dev/BL/root02 /var/mnt/target
+    mkdir -p /var/mnt/target/boot
+    mount "$BOOT_PART" /var/mnt/target/boot
+    mkdir -p /var/mnt/target/boot/efi
+    mount "$EFI_PART" /var/mnt/target/boot/efi
 
-# Create EFI directory structure with some files (simulating existing EFI content)
-mkdir -p /var/mnt/target/boot/efi/EFI/fedora
-touch /var/mnt/target/boot/efi/EFI/fedora/shimx64.efi
-touch /var/mnt/target/boot/efi/EFI/fedora/grubx64.efi
+    # Create EFI directory structure with some files (simulating existing EFI content)
+    mkdir -p /var/mnt/target/boot/efi/EFI/fedora
+    touch /var/mnt/target/boot/efi/EFI/fedora/shimx64.efi
+    touch /var/mnt/target/boot/efi/EFI/fedora/grubx64.efi
 
-# Critical: Mount /var as a separate partition
-mkdir -p /var/mnt/target/var
-mount /dev/BL/var02 /var/mnt/target/var
+    mkdir -p /var/mnt/target/var
+    mount /dev/BL/var02 /var/mnt/target/var
+}
+
+mount_target
 
 echo "Filesystem layout:"
 mount | grep /var/mnt/target || true
@@ -181,21 +184,26 @@ if [[ $is_composefs != "null" ]]; then
     fi
 fi
 
-# Run bootc install to-filesystem from within the container image under test
-podman run \
-    --rm --privileged \
-    -v /var/mnt/target:/target \
-    -v /dev:/dev \
-    --pid=host \
-    --security-opt label=type:unconfined_t \
-    "$TARGET_IMAGE" \
-    bootc install to-filesystem \
-        --disable-selinux \
-        "${COMPOSEFS_BACKEND_PARAMS[@]}" \
-        "${KARGS[@]}" \
-        --root-mount-spec=UUID="$ROOT_UUID" \
-        --boot-mount-spec=UUID="$BOOT_UUID" \
-        /target
+run_install() {
+    # Run bootc install to-filesystem from within the container image under test
+    podman run \
+        --rm --privileged \
+        -v /var/mnt/target:/target \
+        -v /dev:/dev \
+        --pid=host \
+        --security-opt label=type:unconfined_t \
+        "$TARGET_IMAGE" \
+        bootc install to-filesystem \
+            --disable-selinux \
+            "${COMPOSEFS_BACKEND_PARAMS[@]}" \
+            "${KARGS[@]}" \
+            --root-mount-spec=UUID="$ROOT_UUID" \
+            --boot-mount-spec=UUID="$BOOT_UUID" \
+            "$@" \
+            /target
+}
+
+run_install
 
 # Verify the installation succeeded
 echo "Verifying installation..."
