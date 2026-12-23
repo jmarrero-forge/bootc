@@ -334,3 +334,12 @@ check:
   summary: Verify upgrade and switch on an image without podman or bound images
   duration: 30m
   test: nu booted/test-upgrade-without-podman.nu
+
+/test-74-install-to-filesystem-boot-labels:
+  summary: Test the labels of a to-filesystem install onto a separate /boot
+  duration: 30m
+  require:
+  - parted
+  - dosfstools
+  - e2fsprogs
+  test: bash booted/test-install-to-filesystem-boot-labels.sh

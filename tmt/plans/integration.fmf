@@ -552,4 +552,13 @@ execute:
     how: fmf
     test:
       - /tmt/tests/tests/test-73-upgrade-without-podman
+
+/plan-74-install-to-filesystem-boot-labels:
+  summary: Test the labels of a to-filesystem install onto a separate /boot
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-74-install-to-filesystem-boot-labels
+  extra-fixme_skip_if_uki: true
+  extra-selinux_disabled: true
 # END GENERATED PLANS
