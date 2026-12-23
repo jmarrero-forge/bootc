@@ -3,6 +3,7 @@ use std::{path::Path, process::Command};
 use crate::bootc_composefs::boot::{GLOBAL_UKI_ADDONS_DIR, STAGED_GLOBAL_UKI_ADDONS_DIR};
 use crate::bootc_composefs::gc::{GCOpts, composefs_gc};
 use crate::bootc_composefs::rollback::{rename_exchange_bls_entries, rename_exchange_user_cfg};
+use crate::bootc_composefs::selinux::finalize_selinux_policy;
 use crate::bootc_composefs::status::get_composefs_status;
 use crate::bootc_composefs::{aboot, boot::BootType};
 use crate::composefs_consts::STATE_DIR_ABS;
@@ -12,6 +13,7 @@ use crate::store::{BootedComposefs, Storage};
 use anyhow::{Context, Result};
 use bootc_initramfs_setup::mount_composefs_image;
 use bootc_mount::tempmount::TempMount;
+use bootc_utils::journal_ids::COMPOSEFS_FINALIZE_JOURNAL_ID;
 use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
 use cap_std_ext::dirext::CapStdExtDirExt;
 use composefs::generic_tree::{FileSystem, Stat};
@@ -63,8 +65,6 @@ pub(crate) async fn composefs_backend_finalize(
     storage: &Storage,
     booted_cfs: &BootedComposefs,
 ) -> Result<()> {
-    const COMPOSEFS_FINALIZE_JOURNAL_ID: &str = "0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4";
-
     tracing::info!(
         message_id = COMPOSEFS_FINALIZE_JOURNAL_ID,
         bootc.operation = "finalize",
@@ -154,6 +154,8 @@ pub(crate) async fn composefs_backend_finalize(
 
     // Unmount EROFS
     drop(erofs_tmp_mnt);
+
+    finalize_selinux_policy(storage, booted_cfs, &staged_composefs)?;
 
     if staged_composefs.boot_type == BootType::Aboot {
         return finalize_staged_aboot(

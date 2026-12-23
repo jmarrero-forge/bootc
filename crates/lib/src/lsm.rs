@@ -3,13 +3,15 @@ use std::borrow::Cow;
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use bootc_utils::CommandRunExt;
-use camino::{Utf8Path, Utf8PathBuf};
+use bootc_utils::journal_ids::INSTALL_T_JOURNAL_ID;
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use cap_std::fs::Dir;
 use cap_std::fs::{DirBuilder, OpenOptions};
 use cap_std::io_lifetimes::AsFilelike;
@@ -29,8 +31,6 @@ const SELINUX_XATTR: &[u8] = b"security.selinux\0";
 #[cfg(feature = "selinux")]
 const SELINUX_INITIAL_SID_UNLABELED: &str = "unlabeled";
 const SELF_CURRENT: &str = "/proc/self/attr/current";
-/// Journal `MESSAGE_ID` for a failure to enter `install_t`.
-pub(crate) const INSTALL_T_JOURNAL_ID: &str = "6ef49a449e1140d8835ada26ce80e0b9";
 
 /// Whether SELinux is enabled for the current process.
 ///
@@ -300,6 +300,46 @@ pub(crate) fn optional_label(
         .map_err(Into::into)
 }
 
+/// Look up a policy label for a Unix path without requiring the path to be
+/// UTF-8. OSTree's safe wrapper accepts `&str`, while the underlying API takes
+/// a NUL-terminated byte string. This narrowly-scoped FFI call owns both
+/// returned GLib allocations before returning, including the label on the
+/// unusual case where OSTree sets both outputs.
+#[allow(unsafe_code)]
+pub(crate) fn optional_label_os(
+    policy: &ostree::SePolicy,
+    path: &Path,
+    mode: u32,
+) -> Result<Option<Vec<u8>>> {
+    use ostree::glib::translate::{ToGlibPtr, from_glib_full};
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .context("SELinux policy path contains an interior NUL")?;
+    let mut out_label = std::ptr::null_mut();
+    let mut error = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated and lives through the call; `policy`
+    // keeps the instance alive; all output pointers are initialized and their
+    // GLib-owned values are immediately converted with `from_glib_full` below.
+    let succeeded = unsafe {
+        ostree::ffi::ostree_sepolicy_get_label(
+            policy.to_glib_none().0,
+            path.as_ptr(),
+            mode,
+            &mut out_label,
+            std::ptr::null_mut(),
+            &mut error,
+        )
+    };
+    // Convert both outputs so even an unexpected label on error is freed.
+    let label: Option<ostree::glib::GString> = unsafe { from_glib_full(out_label) };
+    let error: Option<ostree::glib::Error> = unsafe { from_glib_full(error) };
+    debug_assert_eq!(succeeded == ostree::glib::ffi::GFALSE, error.is_some());
+    if let Some(error) = error {
+        return Err(error.into());
+    }
+    Ok(label.map(|label| label.as_bytes().to_vec()))
+}
+
 /// A thin wrapper for invoking fsetxattr(security.selinux)
 pub(crate) fn set_security_selinux(fd: std::os::fd::BorrowedFd, label: &[u8]) -> Result<()> {
     rustix::fs::fsetxattr(
@@ -446,6 +486,16 @@ fn ensure_labeled_inner(
     Ok(r)
 }
 
+/// The absolute path to look up in the policy for `path`, which is relative to
+/// the root being labeled. Label lookups match paths textually, so a `.`
+/// component must not get through: `/./boot` matches only the `/.*` catch-all
+/// (`default_t`), not the rules for `/boot`.
+fn label_lookup_path(path: &Utf8Path) -> Utf8PathBuf {
+    let mut abs = Utf8PathBuf::from("/");
+    abs.extend(path.components().filter(|c| *c != Utf8Component::CurDir));
+    abs
+}
+
 /// Given the policy, relabel the target file or directory.
 /// Optionally, an override for the path can be provided
 /// to set the label as if the target has that filename.
@@ -459,7 +509,7 @@ pub(crate) fn relabel(
     assert!(!path.starts_with("/"));
     let as_path = as_path
         .map(Cow::Borrowed)
-        .unwrap_or_else(|| Utf8Path::new("/").join(path).into());
+        .unwrap_or_else(|| label_lookup_path(path).into());
     let label = require_label(policy, &as_path, metadata.mode())?;
     tracing::trace!("Setting label for {path} to {label}");
     set_security_selinux_path(root, &path, label.as_bytes())
@@ -550,9 +600,9 @@ pub(crate) fn ensure_dir_labeled_recurse(
     // When SELinux is unavailable to this process, retain the conservative
     // xattr-presence behavior in `has_security_selinux_inner`.
     let unlabeled_type = UnlabeledType::query()?;
-    // Juggle the cap-std requirement for relative paths vs the libselinux
-    // requirement for absolute paths by special casing the empty string "" as "."
-    // just for the initial directory enumeration.
+    // cap-std can't open the empty path, so the starting directory is opened
+    // as "." when the path is empty. The walk's paths are based on `path`
+    // itself, so they never start with "./".
     let path_for_read = if path.as_str().is_empty() {
         Utf8Path::new(".")
     } else {
@@ -573,7 +623,7 @@ pub(crate) fn ensure_dir_labeled_recurse(
     let config = WalkConfiguration::default()
         .noxdev()
         .skip_mountpoints()
-        .path_base(path_for_read.as_std_path());
+        .path_base(path.as_std_path());
 
     root.open_dir(path_for_read)?
         .walk::<_, anyhow::Error>(&config, |component| {
@@ -645,7 +695,7 @@ pub(crate) fn ensure_dir_labeled(
         .map(|policy| {
             let as_path = as_path
                 .map(Cow::Borrowed)
-                .unwrap_or_else(|| Utf8Path::new("/").join(destname).into());
+                .unwrap_or_else(|| label_lookup_path(destname).into());
             require_label(policy, &as_path, libc::S_IFDIR | mode.as_raw_mode())
         })
         .transpose()
@@ -685,7 +735,7 @@ where
     let destname = destname.as_ref();
     let label = policy
         .map(|policy| {
-            let abs_destname = Utf8Path::new("/").join(destname);
+            let abs_destname = label_lookup_path(destname);
             require_label(policy, &abs_destname, libc::S_IFREG | mode.as_raw_mode())
         })
         .transpose()?;
@@ -722,6 +772,23 @@ mod tests {
         }
         let found: &[(&[u8], &[u8])] = &[(b"foo", b"bar"), (SELINUX_XATTR, b"foo_t")];
         assert!(xattrs_have_selinux(&Variant::from(found)));
+    }
+
+    #[test]
+    fn test_label_lookup_path() {
+        let cases = [
+            ("", "/"),
+            (".", "/"),
+            ("./", "/"),
+            ("boot", "/boot"),
+            ("./boot", "/boot"),
+            ("./boot/grub2/grub.cfg", "/boot/grub2/grub.cfg"),
+            ("ostree/bootc", "/ostree/bootc"),
+            ("./.bootc-aleph.json", "/.bootc-aleph.json"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(label_lookup_path(path.into()), expected, "{path:?}");
+        }
     }
 
     #[test]

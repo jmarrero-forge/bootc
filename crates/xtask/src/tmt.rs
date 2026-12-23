@@ -29,6 +29,12 @@ const FIELD_BECAUSE: &str = "because";
 const FIELD_FIXME_SKIP_IF_COMPOSEFS: &str = "fixme_skip_if_composefs";
 const FIELD_FIXME_SKIP_IF_UKI: &str = "fixme_skip_if_uki";
 
+/// For tests that need the VM booted with SELinux disabled (`selinux=0`),
+/// as e.g. image builders often run `bootc install`. A UKI's kernel command
+/// line can't be changed, so there the VM boots as usual.
+const FIELD_SELINUX_DISABLED: &str = "selinux_disabled";
+const KARG_SELINUX_DISABLED: &str = "selinux=0";
+
 /// For tests that should only run for composefs systems
 /// Ex. composefs-gc
 const FIELD_SKIP_IF_OSTREE: &str = "skip_if_ostree";
@@ -282,6 +288,7 @@ struct PlanMetadata {
     skip_if_composefs: bool,
     skip_if_ostree: bool,
     skip_if_uki: bool,
+    selinux_disabled: bool,
 }
 
 /// Parse integration.fmf to extract harness metadata for all plans.
@@ -367,6 +374,18 @@ fn parse_plan_metadata(
                         ..Default::default()
                     });
             }
+        }
+
+        if let Some(selinux_disabled) = plan_data
+            .get(serde_yaml::Value::String(format!(
+                "extra-{FIELD_SELINUX_DISABLED}"
+            )))
+            .and_then(|v| v.as_bool())
+        {
+            plan_metadata
+                .entry(plan_name.to_string())
+                .or_default()
+                .selinux_disabled = selinux_disabled;
         }
 
         if let Some(skip_if_ostree) = plan_data.get(&serde_yaml::Value::String(format!(
@@ -611,6 +630,11 @@ pub(crate) fn run_tmt(sh: &Shell, args: &RunTmtArgs) -> Result<()> {
 
             let mut opts = Vec::new();
 
+            tmt_env_vars.push(format!(
+                "BOOTC_seal_state={}",
+                args.seal_state.as_ref().unwrap_or(&SealState::Unsealed)
+            ));
+
             // If test wants bind storage, the distro supports it, and it wasn't
             // explicitly disabled, add --bind-storage-ro
             let use_bind_storage =
@@ -644,6 +668,20 @@ pub(crate) fn run_tmt(sh: &Shell, args: &RunTmtArgs) -> Result<()> {
             }
 
             opts.extend(bcvk_opts.install_args());
+
+            let selinux_disabled = plan_metadata
+                .iter()
+                .find(|(key, _)| plan.ends_with(key.as_str()))
+                .is_some_and(|(_, metadata)| metadata.selinux_disabled);
+            if selinux_disabled {
+                if matches!(args.boot_type, crate::BootType::Uki) {
+                    println!(
+                        "Note: Test wants {KARG_SELINUX_DISABLED}, but a UKI's command line can't take it; booting with SELinux"
+                    );
+                } else {
+                    opts.push(format!("--karg={KARG_SELINUX_DISABLED}"));
+                }
+            }
 
             opts
         };
@@ -1154,6 +1192,8 @@ struct TestDef {
     skip_if_ostree: bool,
     /// Whether to skip this test for images with UKI
     skip_if_uki: bool,
+    /// Whether to boot the VM with SELinux disabled
+    selinux_disabled: bool,
     /// TMT fmf attributes to pass through (summary, duration, adjust, etc.)
     tmt: serde_yaml::Value,
 }
@@ -1360,6 +1400,12 @@ fn generate_integration() -> Result<(String, String)> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let selinux_disabled = metadata
+            .extra
+            .get(FIELD_SELINUX_DISABLED)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         tests.push(TestDef {
             number: metadata.number,
             name: display_name,
@@ -1369,6 +1415,7 @@ fn generate_integration() -> Result<(String, String)> {
             skip_if_composefs,
             skip_if_ostree,
             skip_if_uki,
+            selinux_disabled,
             tmt: metadata.tmt,
         });
     }
@@ -1510,6 +1557,13 @@ fn generate_integration() -> Result<(String, String)> {
         if test.skip_if_uki {
             plan_value.insert(
                 serde_yaml::Value::String(format!("extra-{}", FIELD_FIXME_SKIP_IF_UKI)),
+                serde_yaml::Value::Bool(true),
+            );
+        }
+
+        if test.selinux_disabled {
+            plan_value.insert(
+                serde_yaml::Value::String(format!("extra-{FIELD_SELINUX_DISABLED}")),
                 serde_yaml::Value::Bool(true),
             );
         }
@@ -1836,6 +1890,24 @@ use anyhow::Result;
             let plan = &plans["/plan-51-switch-from-delta"];
             assert_eq!(plan.export_image, expected);
             assert!(plan.try_bind_storage);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_plan_selinux_disabled() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = Utf8Path::from_path(file.path()).unwrap();
+        for (value, expected) in [("true", true), ("false", false), ("invalid", false)] {
+            std::fs::write(
+                path,
+                format!("/plan-74-test:\n  extra-selinux_disabled: {value}\n"),
+            )?;
+            let plans = parse_plan_metadata(path)?;
+            let selinux_disabled = plans
+                .get("/plan-74-test")
+                .is_some_and(|plan| plan.selinux_disabled);
+            assert_eq!(selinux_disabled, expected, "{value}");
         }
         Ok(())
     }
