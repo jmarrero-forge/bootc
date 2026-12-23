@@ -2529,6 +2529,26 @@ async fn install_to_filesystem_impl(
         let mut path = Utf8PathBuf::from("");
         crate::lsm::ensure_dir_labeled_recurse(&rootfs.physical_root, &mut path, &policy, None)
             .context("Final SELinux relabeling of physical root")?;
+        // That walk doesn't leave the root filesystem, but /boot is often a
+        // separate one (e.g. a boot partition mounted there for `install
+        // to-filesystem`), holding what the bootloader installation wrote.
+        // Those files are unlabeled unless the kernel labeled them from
+        // /boot's own label: not when the install runs without SELinux, nor
+        // on composefs, which never labels a to-filesystem /boot itself.
+        // So label /boot as its own filesystem; the walk skips the ESP
+        // mounted below it. A /boot on the root filesystem was covered
+        // above, so skip it unless we can't tell.
+        let boot_is_separate = rootfs.physical_root.try_exists(BOOT)?
+            && rootfs
+                .physical_root
+                .is_mountpoint(BOOT)
+                .context("Checking whether /boot is a mount")?
+                != Some(false);
+        if boot_is_separate {
+            let mut path = Utf8PathBuf::from(BOOT);
+            crate::lsm::ensure_dir_labeled_recurse(&rootfs.physical_root, &mut path, &policy, None)
+                .context("Final SELinux relabeling of /boot")?;
+        }
     } else {
         tracing::debug!("Skipping final SELinux relabel (SELinux is disabled)");
     }
