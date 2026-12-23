@@ -9,6 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use bootc_utils::{EfiError, read_uefi_var_byte};
+use cap_std_ext::{cap_std::ambient_authority, dirext::CapStdExtDirExt};
 use clap::Parser;
 use rustix::{
     fs::{CWD, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
@@ -20,7 +22,7 @@ use rustix::{
     path,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use composefs::{
     fsverity::{CompareVerityError, FsVerityHashValue, MeasureVerityError, Sha512HashValue},
@@ -138,6 +140,33 @@ pub struct Config {
 
 /// Default path to the setup-root configuration file, relative to the booted root.
 pub const SETUP_ROOT_CONF_PATH: &str = "/usr/lib/composefs/setup-root-conf.toml";
+
+/// Read [`SETUP_ROOT_CONF_PATH`] inside of `root_mnt_path` to get the
+/// mount type for /etc
+pub fn get_etc_mount_type(root_mnt_path: &cap_std_ext::cap_std::fs::Dir) -> Result<MountType> {
+    let text = root_mnt_path
+        .read_to_string_optional(SETUP_ROOT_CONF_PATH.strip_prefix("/").unwrap())
+        .with_context(|| format!("Could not read {SETUP_ROOT_CONF_PATH}"))?;
+
+    let Some(text) = text else {
+        // bind is the default mount type
+        return Ok(MountType::Bind);
+    };
+
+    let config: Config =
+        toml::from_str(&text).with_context(|| format!("Parsing {SETUP_ROOT_CONF_PATH} as toml"))?;
+
+    match config.etc.mount {
+        Some(m_type) => Ok(m_type),
+        None => {
+            if config.etc.transient {
+                Ok(MountType::Transient)
+            } else {
+                Ok(MountType::Bind)
+            }
+        }
+    }
+}
 
 /// Returns `true` if the configuration at `path` requests a transient `/etc`
 /// overlay.  Used by the systemd generator to decide whether to emit the
@@ -273,7 +302,7 @@ fn mount_tmpfs_for_overlay() -> Result<OwnedFd> {
 /// The merged view takes its dir metadata from the upper, hence the explicit
 /// upper mode. The work dir is kernel-internal; 0700 is fine.
 /// See: <https://github.com/composefs/composefs-rs/issues/287>
-fn build_overlay_fd(
+pub fn build_overlay_fd(
     base: impl AsFd,
     state: impl AsFd,
     source: &str,
@@ -545,6 +574,69 @@ pub fn mount_subdir(
     }
 }
 
+/// What a block device is stacked on, according to its `slaves` in sysfs
+#[derive(Debug)]
+enum Slaves {
+    /// Nothing, as for a partition
+    None,
+    /// One or more devices on a single disk; the first of them
+    OneDisk(String),
+    /// Devices on more than one disk, as for RAID or LVM across disks
+    SeveralDisks,
+}
+
+fn read_devnum(device: &Path) -> Result<String> {
+    let path = device.join("dev");
+    let devnum =
+        std::fs::read_to_string(&path).with_context(|| format!("Reading {}", path.display()))?;
+    Ok(devnum.trim().to_owned())
+}
+
+fn whole_disk(device: &Path) -> Result<String> {
+    if device.join("partition").try_exists()? {
+        read_devnum(&device.join(".."))
+    } else {
+        read_devnum(device)
+    }
+}
+
+fn slaves(sysfs: &Path, devnum: &str) -> Result<Slaves> {
+    let dir = sysfs.join("dev/block").join(devnum).join("slaves");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Slaves::None),
+        Err(e) => return Err(e).with_context(|| format!("Reading {}", dir.display())),
+    };
+
+    let mut first: Option<(String, String)> = None;
+    for entry in entries {
+        let slave = entry?.path();
+        let disk = whole_disk(&slave)?;
+        match &first {
+            None => first = Some((read_devnum(&slave)?, disk)),
+            Some((_, first_disk)) if *first_disk == disk => {}
+            Some(_) => return Ok(Slaves::SeveralDisks),
+        }
+    }
+
+    Ok(first.map_or(Slaves::None, |(devnum, _)| Slaves::OneDisk(devnum)))
+}
+
+/// Follows a stacked block device, such as an unlocked LUKS volume or an LVM
+/// logical volume, down to the partition it sits on, the same way systemd's
+/// get_block_device_harder() does for a root filesystem that isn't an
+/// overlay. A device stacked on more than one disk is returned as it is.
+fn originating_device(sysfs: &Path, devnum: &str) -> Result<String> {
+    let mut current = devnum.to_owned();
+    loop {
+        match slaves(sysfs, &current)? {
+            Slaves::None => return Ok(current),
+            Slaves::OneDisk(next) => current = next,
+            Slaves::SeveralDisks => return Ok(devnum.to_owned()),
+        }
+    }
+}
+
 #[context("GPT workaround")]
 /// Workaround for /dev/gpt-auto-root
 pub fn gpt_workaround() -> Result<()> {
@@ -557,17 +649,50 @@ pub fn gpt_workaround() -> Result<()> {
         Err(e) => Err(e)?,
     };
 
-    let target = format!(
-        "/dev/block/{}:{}",
-        major(rootdev.st_rdev),
-        minor(rootdev.st_rdev)
-    );
+    // systemd-gpt-auto-generator takes the device named by volatile-root as it
+    // is, without looking beneath dm-crypt as it does for a real root
+    // filesystem, and looks for the ESP and XBOOTLDR partitions on its disk.
+    let device = originating_device(
+        Path::new("/sys"),
+        &format!("{}:{}", major(rootdev.st_rdev), minor(rootdev.st_rdev)),
+    )?;
+    let target = format!("/dev/block/{device}");
     // Handle the case where the symlink was already created before bootc
     // runs, e.g. by ostree-prepare-root
     // (https://github.com/ostreedev/ostree/pull/3608).
     match symlink(target, "/run/systemd/volatile-root") {
         Ok(()) | Err(Errno::EXIST) => Ok(()),
         Err(err) => Err(err).context("Creating /run/systemd/volatile-root"),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ComposefsBootState {
+    pub secure_boot: bool,
+}
+
+impl ComposefsBootState {
+    fn new() -> Result<Self> {
+        let s = Self {
+            secure_boot: secure_boot_status()?,
+        };
+
+        Ok(s)
+    }
+}
+
+/// Created by the initramfs relative to `/run`
+/// Contains serialized [`ComposefsBootState`]
+pub const COMPOSEFS_STATE_FILE: &str = "composefs-booted";
+
+const SECURE_BOOT_EFIVAR: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+#[context("Checking secure boot status")]
+fn secure_boot_status() -> Result<bool> {
+    match read_uefi_var_byte(SECURE_BOOT_EFIVAR) {
+        Ok(v) => Ok(v == 1),
+        Err(EfiError::SystemNotUEFI) | Err(EfiError::MissingVar) => Ok(false),
+        Err(e) => anyhow::bail!("Reading {SECURE_BOOT_EFIVAR}: {e:?}"),
     }
 }
 
@@ -695,6 +820,18 @@ pub fn setup_root(args: Args) -> Result<()> {
         Ok(()) | Err(Errno::NOENT) => {}
         Err(err) => Err(err)?,
     }
+
+    // Write /run/composefs-booted with secureboot state
+    let cfs_state = ComposefsBootState::new()?;
+
+    let run = cap_std_ext::cap_std::fs::Dir::open_ambient_dir("/run", ambient_authority())
+        .context("Opening /run")?;
+
+    run.atomic_write(
+        COMPOSEFS_STATE_FILE,
+        serde_json::to_vec(&cfs_state)?.as_slice(),
+    )
+    .with_context(|| format!("Writing to {COMPOSEFS_STATE_FILE}"))?;
 
     // etc + var
     let state = open_dir(
@@ -980,5 +1117,75 @@ mod tests {
                 "irrelevant argument was treated as a candidate: {cmdline}"
             );
         }
+    }
+
+    fn add_device(sysfs: &Path, path: &str, devnum: &str) -> Result<PathBuf> {
+        let dir = sysfs.join("devices").join(path);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("dev"), format!("{devnum}\n"))?;
+        fs::create_dir_all(sysfs.join("dev/block"))?;
+        std::os::unix::fs::symlink(&dir, sysfs.join("dev/block").join(devnum))?;
+        Ok(dir)
+    }
+
+    fn add_partition(sysfs: &Path, path: &str, devnum: &str) -> Result<PathBuf> {
+        let dir = add_device(sysfs, path, devnum)?;
+        fs::write(dir.join("partition"), "1\n")?;
+        Ok(dir)
+    }
+
+    fn add_stacked(sysfs: &Path, path: &str, devnum: &str, on: &[&Path]) -> Result<PathBuf> {
+        let dir = add_device(sysfs, path, devnum)?;
+        fs::create_dir(dir.join("slaves"))?;
+        for slave in on {
+            std::os::unix::fs::symlink(slave, dir.join("slaves").join(slave.file_name().unwrap()))?;
+        }
+        Ok(dir)
+    }
+
+    #[test]
+    fn test_originating_device() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sysfs = tmp.path();
+        add_device(sysfs, "vda", "252:0")?;
+        add_device(sysfs, "vdb", "252:16")?;
+        let vda = |n: u32| add_partition(sysfs, &format!("vda/vda{n}"), &format!("252:{n}"));
+        let vdb = |n: u32| add_partition(sysfs, &format!("vdb/vdb{n}"), &format!("252:{}", 16 + n));
+        let dm = |n: u32, on: &[&Path]| {
+            add_stacked(
+                sysfs,
+                &format!("virtual/block/dm-{n}"),
+                &format!("253:{n}"),
+                on,
+            )
+        };
+
+        let luks = dm(0, &[&vda(3)?])?;
+        dm(1, &[&luks])?;
+        dm(2, &[&vda(4)?, &vda(5)?])?;
+        dm(3, &[&vda(6)?, &vdb(1)?])?;
+        let raid = add_stacked(sysfs, "virtual/block/md0", "9:0", &[&vda(7)?, &vdb(2)?])?;
+        dm(4, &[&raid])?;
+        dm(5, &[])?;
+
+        let cases = [
+            ("252:3", &["252:3"][..], "partition"),
+            ("252:0", &["252:0"], "whole disk"),
+            ("253:0", &["252:3"], "LUKS on a partition"),
+            ("253:1", &["252:3"], "LVM on LUKS"),
+            (
+                "253:2",
+                &["252:4", "252:5"],
+                "dm-verity with data and hash on one disk",
+            ),
+            ("253:3", &["253:3"], "LVM across two disks"),
+            ("253:4", &["253:4"], "LUKS on RAID across two disks"),
+            ("253:5", &["253:5"], "mapping without slaves"),
+        ];
+        for (devnum, expected, case) in cases {
+            let found = originating_device(sysfs, devnum)?;
+            assert!(expected.contains(&found.as_str()), "{case}: {found}");
+        }
+        Ok(())
     }
 }

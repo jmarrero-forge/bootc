@@ -70,6 +70,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bootc_mount::tempmount::TempMount;
+use bootc_utils::journal_ids::COMPOSEFS_BOOT_SETUP_JOURNAL_ID;
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std_ext::{
     cap_std::{ambient_authority, fs::Dir},
@@ -108,7 +109,7 @@ use crate::bootc_composefs::repo::BootImage;
 use crate::bootc_composefs::state::{get_booted_bls, write_composefs_state};
 use crate::bootc_composefs::status::build_composefs_karg;
 use crate::bootc_composefs::uki_addon::{UkiAddonType, UkiAddonsList, list_installed_uki_addons};
-use crate::bootc_kargs::compute_new_kargs;
+use crate::bootc_kargs::{compute_new_kargs, get_kargs_in_root};
 use crate::composefs_consts::{
     BLS_ENTRY_FILE_PREFIX, TYPE1_BOOT_DIR_PREFIX, TYPE1_ENT_PATH, TYPE1_ENT_PATH_STAGED,
 };
@@ -564,9 +565,15 @@ pub(crate) fn os_id_from_sort_key(sort_key: &str) -> Option<&str> {
     Some(os_id)
 }
 
-/// Returns the name of the directory where we store Type1 boot entries
-pub(crate) fn get_type1_dir_name(depl_verity: &str) -> String {
-    format!("{TYPE1_BOOT_DIR_PREFIX}{depl_verity}")
+/// Returns the name of the directory where we store Type1 boot entries.
+///
+/// New directories are named after the sha256 boot digest of the vmlinuz +
+/// initrd they hold. Older ones are named after a deployment's 128 hex
+/// character verity, but some firmware (e.g. HP G10 laptops) hangs loading a
+/// kernel from a path that long. Readers treat the part after the prefix as
+/// an opaque name, so both kinds are valid.
+pub(crate) fn get_type1_dir_name(id: &str) -> String {
+    format!("{TYPE1_BOOT_DIR_PREFIX}{id}")
 }
 
 /// Returns the name of a UKI given verity digest
@@ -730,14 +737,12 @@ pub(crate) fn find_vmlinuz_initrd_duplicate(
 #[context("Writing BLS entries to disk")]
 fn write_bls_boot_entries_to_disk(
     boot_dir: &Utf8PathBuf,
-    deployment_id: &Sha512HashValue,
+    dir_name: &str,
     entry: &UsrLibModulesVmlinuz<Sha512HashValue>,
     repo: &crate::store::ComposefsRepository,
 ) -> Result<()> {
-    let dir_name = get_type1_dir_name(&deployment_id.to_hex());
-
-    // Write the initrd and vmlinuz at /boot/composefs-<id>/
-    let path = boot_dir.join(&dir_name);
+    // Write the initrd and vmlinuz at /boot/bootc_composefs-<boot digest>/
+    let path = boot_dir.join(dir_name);
     create_dir_all(&path)?;
 
     let entries_dir = Dir::open_ambient_dir(&path, ambient_authority())
@@ -831,20 +836,11 @@ pub(crate) fn setup_composefs_bls_boot(
     entry: &ComposefsBootEntry<Sha512HashValue>,
     mounted_erofs: &Dir,
 ) -> Result<String> {
-    let id_hex = id.to_hex();
-
     let (boot_partition, mut cmdline_refs, bootloader) = match setup_type {
         BootSetupType::Setup((root_setup, state, postfetch, allow_missing_fsverity)) => {
             // root_setup.kargs has [root=UUID=<UUID>, "rw"]
-            let mut cmdline_options = Cmdline::new();
-
-            cmdline_options.extend(&root_setup.kargs);
-
-            if let Some(user_kargs) = &state.config_opts.karg {
-                for karg in user_kargs {
-                    cmdline_options.extend(karg);
-                }
-            }
+            let kargsd = get_kargs_in_root(mounted_erofs, std::env::consts::ARCH)?;
+            let mut cmdline_options = state.install_kargs(&root_setup.kargs, &kargsd);
 
             let composefs_cmdline =
                 build_composefs_karg(id.clone(), format_version, allow_missing_fsverity);
@@ -913,15 +909,12 @@ pub(crate) fn setup_composefs_bls_boot(
         }
     };
 
-    let is_upgrade = matches!(setup_type, BootSetupType::Upgrade(..));
-
-    let current_root = if is_upgrade {
-        Some(&Dir::open_ambient_dir("/", ambient_authority()).context("Opening root")? as &Dir)
-    } else {
-        None
-    };
-
-    compute_new_kargs(mounted_erofs, current_root, &mut cmdline_refs)?;
+    // A new install already has the kargs.d entries from install_kargs()
+    if matches!(setup_type, BootSetupType::Upgrade(..)) {
+        let current_root =
+            Dir::open_ambient_dir("/", ambient_authority()).context("Opening root")?;
+        compute_new_kargs(mounted_erofs, Some(&current_root), &mut cmdline_refs)?;
+    }
 
     let (entry_paths, _tmpdir_guard) = match bootloader.kind()? {
         BootloaderKind::GRUBClassic => {
@@ -988,9 +981,33 @@ pub(crate) fn setup_composefs_bls_boot(
                 }
             };
 
-            let mut bls_config = BLSConfig::default();
+            let shared_entry = match setup_type {
+                BootSetupType::Setup(_) => None,
+                BootSetupType::Upgrade((storage, ..)) => {
+                    find_vmlinuz_initrd_duplicate(storage, &boot_digest)?
+                }
+            };
 
-            let entries_dir = get_type1_dir_name(&id_hex);
+            // Multiple deployments could be using the same kernel + initrd, but there
+            // would be only one available
+            //
+            // Symlinking directories themselves would be better, but vfat does not support
+            // symlinks
+            let entries_dir = match shared_entry {
+                Some(shared_entry) => shared_entry,
+                None => {
+                    let entries_dir = get_type1_dir_name(&boot_digest);
+                    write_bls_boot_entries_to_disk(
+                        &entry_paths.entries_path,
+                        &entries_dir,
+                        usr_lib_modules_vmlinuz,
+                        &repo,
+                    )?;
+                    entries_dir
+                }
+            };
+
+            let mut bls_config = BLSConfig::default();
 
             bls_config
                 .with_title(title)
@@ -1004,53 +1021,6 @@ pub(crate) fn setup_composefs_bls_boot(
                     initrd: vec![entry_paths.abs_entries_path.join(&entries_dir).join(INITRD)],
                     options: Some(cmdline_refs),
                 });
-
-            let shared_entry = match setup_type {
-                BootSetupType::Setup(_) => None,
-                BootSetupType::Upgrade((storage, ..)) => {
-                    find_vmlinuz_initrd_duplicate(storage, &boot_digest)?
-                }
-            };
-
-            match shared_entry {
-                Some(shared_entry) => {
-                    // Multiple deployments could be using the same kernel + initrd, but there
-                    // would be only one available
-                    //
-                    // Symlinking directories themselves would be better, but vfat does not support
-                    // symlinks
-                    match bls_config.cfg_type {
-                        BLSConfigType::NonEFI {
-                            ref mut linux,
-                            ref mut initrd,
-                            ..
-                        } => {
-                            *linux = entry_paths
-                                .abs_entries_path
-                                .join(&shared_entry)
-                                .join(VMLINUZ);
-
-                            *initrd = vec![
-                                entry_paths
-                                    .abs_entries_path
-                                    .join(&shared_entry)
-                                    .join(INITRD),
-                            ];
-                        }
-
-                        _ => unreachable!(),
-                    };
-                }
-
-                None => {
-                    write_bls_boot_entries_to_disk(
-                        &entry_paths.entries_path,
-                        id,
-                        usr_lib_modules_vmlinuz,
-                        &repo,
-                    )?;
-                }
-            };
 
             (bls_config, boot_digest, os_id)
         }
@@ -2827,8 +2797,6 @@ pub(crate) async fn setup_composefs_boot(
     pull_result: &composefs_oci::PullResult<Sha512HashValue>,
     allow_missing_fsverity: bool,
 ) -> Result<()> {
-    const COMPOSEFS_BOOT_SETUP_JOURNAL_ID: &str = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5";
-
     tracing::info!(
         message_id = COMPOSEFS_BOOT_SETUP_JOURNAL_ID,
         bootc.operation = "boot_setup",
@@ -3045,6 +3013,18 @@ mod tests {
         assert!(grub_bls_abs_entries_path(Utf8Path::new("/")).is_err());
         assert!(grub_bls_abs_entries_path(&td.join("nonexistent/boot")).is_err());
         Ok(())
+    }
+
+    /// HP G10 firmware hangs loading a kernel from a 163 character path but
+    /// boots from 160 (bootc-dev/bootc#2585); stay well below that.
+    #[test]
+    fn test_type1_esp_kernel_path_length() {
+        let boot_digest = hex::encode(openssl::sha::sha256(b"vmlinuz+initrd"));
+        let path = Utf8PathBuf::from("/")
+            .join(EFI_LINUX)
+            .join(get_type1_dir_name(&boot_digest))
+            .join(VMLINUZ);
+        assert_eq!(path.as_str().len(), 99, "{path}");
     }
 
     #[test]

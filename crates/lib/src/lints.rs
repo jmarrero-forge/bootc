@@ -884,6 +884,38 @@ fn check_varlog(root: &Dir, config: &LintExecutionConfig) -> LintResult {
 }
 
 #[distributed_slice(LINTS)]
+static LINT_VAR_CACHE: Lint = Lint::new_warning(
+    "var-cache",
+    indoc! { r#"
+Check for non-empty regular files in `/var/cache`. Content in `/var` is only applied from the
+initial image; it is not replaced across updates or `bootc switch`, so cached data
+baked into the image grows stale against the new image contents and can break tools
+at runtime. A known case is `/var/cache/ldconfig/aux-cache`, which can make `ldconfig`
+fail after switching between images with different library versions.
+
+Cached data is by definition regenerable: remove it as part of the image build
+(e.g. `dnf clean all`), and let tools recreate their caches at runtime.
+"#},
+    check_var_cache,
+);
+fn check_var_cache(root: &Dir, config: &LintExecutionConfig) -> LintResult {
+    let Some(d) = root.open_dir_optional("var/cache")? else {
+        return lint_ok();
+    };
+    let mut nonempty_regfiles = BTreeSet::new();
+    collect_nonempty_regfiles(&d, "/var/cache".into(), &mut nonempty_regfiles)?;
+
+    if nonempty_regfiles.is_empty() {
+        return lint_ok();
+    }
+
+    let header =
+        "Found cached data in /var/cache that will persist across upgrades and can go stale";
+    let items = nonempty_regfiles.iter().map(PathQuotedDisplay::new);
+    format_lint_err_from_items(config, header, items)
+}
+
+#[distributed_slice(LINTS)]
 static LINT_VAR_TMPFILES: Lint = Lint::new_warning(
     "var-tmpfiles",
     indoc! { r#"
@@ -1116,10 +1148,6 @@ fn resolve_runtime_bins<'a>(podman: &'a str, skopeo: &'a str) -> Vec<&'a str> {
     bins
 }
 
-fn resolved_runtime_bins() -> Vec<&'static str> {
-    resolve_runtime_bins(bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
-}
-
 #[distributed_slice(LINTS)]
 static LINT_RUNTIME_DEPS: Lint = Lint::new_warning(
     "runtime-deps",
@@ -1127,7 +1155,8 @@ static LINT_RUNTIME_DEPS: Lint = Lint::new_warning(
 Check that required runtime dependencies are present in the image. The ostree
 command is not required for images that ship
 /usr/lib/composefs/setup-root-conf.toml and no ostree prepare-root.conf, unless
-they embed an ostree repository.
+they embed an ostree repository. The podman command is required only for images
+with logically bound images.
 "#},
     check_runtime_deps,
 );
@@ -1147,17 +1176,34 @@ fn requires_ostree_command(root: &Dir) -> Result<bool> {
 }
 
 fn check_runtime_deps(root: &Dir, _config: &LintExecutionConfig) -> LintResult {
+    check_runtime_bins(root, bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
+}
+
+/// `podman` and `skopeo` name the executables that bootc runs as those tools.
+/// When both name one executable, that executable fetches every image, so the
+/// lint requires it for every image.
+fn check_runtime_bins(root: &Dir, podman: &str, skopeo: &str) -> LintResult {
     let mut missing = Vec::new();
-    for bin in resolved_runtime_bins() {
+    for bin in resolve_runtime_bins(podman, skopeo) {
         if crate::utils::have_executable_in_root(root, bin)? {
             continue;
         }
         // A failed lookup must not hide the results of the other lints
-        let required = bin != "ostree"
-            || requires_ostree_command(root).unwrap_or_else(|e| {
+        let required = if bin == "ostree" {
+            requires_ostree_command(root).unwrap_or_else(|e| {
                 tracing::debug!("Assuming that the image needs ostree: {e:#}");
                 true
-            });
+            })
+        } else if bin == podman && bin != skopeo {
+            crate::boundimage::query_bound_images(root)
+                .map(|images| !images.is_empty())
+                .unwrap_or_else(|e| {
+                    tracing::debug!("Assuming that the image needs podman: {e:#}");
+                    true
+                })
+        } else {
+            true
+        };
         if !required {
             continue;
         }
@@ -1217,6 +1263,10 @@ mod tests {
         }
 
         Ok(root)
+    }
+
+    fn resolved_runtime_bins() -> Vec<&'static str> {
+        resolve_runtime_bins(bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
     }
 
     fn add_runtime_bin(root: &Dir, bin: &str) -> Result<()> {
@@ -1374,6 +1424,55 @@ mod tests {
                   /var/log/somefile.log
                   /var/log/someproject/audit.log
                   /var/log/someproject/info.log
+                "# }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_var_cache() -> Result<()> {
+        let root = &fixture()?;
+        let config = &LintExecutionConfig::default();
+        // No /var/cache at all, then an empty one: both pass.
+        check_var_cache(root, config).unwrap().unwrap();
+        root.create_dir_all("var/cache")?;
+        check_var_cache(root, config).unwrap().unwrap();
+
+        // Empty files and directories hold no cached data.
+        root.create_dir_all("var/cache/ldconfig")?;
+        root.write("var/cache/ldconfig/aux-cache", b"")?;
+        check_var_cache(root, config).unwrap().unwrap();
+
+        // Symlinks are skipped too.
+        root.symlink_contents("../run/cache", "var/cache/runtime")?;
+        check_var_cache(root, config).unwrap().unwrap();
+
+        // The motivating case (BIFROST-1539): a non-empty ldconfig aux cache.
+        root.atomic_write("var/cache/ldconfig/aux-cache", "aux cache data")?;
+        let Err(e) = check_var_cache(root, config).unwrap() else {
+            unreachable!()
+        };
+        similar_asserts::assert_eq!(
+            e.to_string(),
+            indoc! { r#"
+                Found cached data in /var/cache that will persist across upgrades and can go stale:
+                  /var/cache/ldconfig/aux-cache
+                "# }
+        );
+
+        // All findings are reported together, sorted by path.
+        root.create_dir_all("var/cache/dnf")?;
+        root.atomic_write("var/cache/dnf/packages.solv", "solv data")?;
+        let Err(e) = check_var_cache(root, config).unwrap() else {
+            unreachable!()
+        };
+        similar_asserts::assert_eq!(
+            e.to_string(),
+            indoc! { r#"
+                Found cached data in /var/cache that will persist across upgrades and can go stale:
+                  /var/cache/dnf/packages.solv
+                  /var/cache/ldconfig/aux-cache
                 "# }
         );
 
@@ -2053,6 +2152,14 @@ mod tests {
     fn test_runtime_deps() -> Result<()> {
         let root = &fixture()?;
         let config = &LintExecutionConfig::default();
+        let bound_image = format!("{}/foo.image", crate::boundimage::BOUND_IMAGE_DIR);
+        root.create_dir_all(crate::boundimage::BOUND_IMAGE_DIR)?;
+        root.create_dir_all("usr/share/containers/systemd")?;
+        root.write(
+            "usr/share/containers/systemd/foo.image",
+            "[Image]\nImage=quay.io/example/foo:latest\n",
+        )?;
+        root.symlink_contents("/usr/share/containers/systemd/foo.image", &bound_image)?;
 
         let bins = resolved_runtime_bins();
         let err = check_runtime_deps(root, config)?.unwrap_err();
@@ -2072,6 +2179,17 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!("Missing required runtime dependencies: {podman}")
+        );
+
+        // Without bound images, bootc never runs podman
+        root.remove_file(&bound_image)?;
+        check_runtime_deps(root, config)??;
+
+        // One executable that serves as both podman and skopeo stays required
+        let err = check_runtime_bins(root, "dtool", "dtool")?.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Missing required runtime dependencies: dtool"
         );
 
         assert_eq!(

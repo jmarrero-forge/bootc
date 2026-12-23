@@ -8,6 +8,7 @@ mod command;
 pub use command::*;
 mod iterators;
 pub use iterators::*;
+pub mod journal_ids;
 mod path;
 pub use path::*;
 /// Re-execute the current process
@@ -20,6 +21,8 @@ mod tracing_util;
 pub use tracing_util::*;
 mod uki;
 pub use uki::*;
+mod uefi;
+pub use uefi::*;
 
 /// The name of our binary
 pub const NAME: &str = "bootc";
