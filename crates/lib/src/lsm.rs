@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use bootc_utils::CommandRunExt;
 use bootc_utils::journal_ids::INSTALL_T_JOURNAL_ID;
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use cap_std::fs::Dir;
 use cap_std::fs::{DirBuilder, OpenOptions};
 use cap_std::io_lifetimes::AsFilelike;
@@ -486,6 +486,16 @@ fn ensure_labeled_inner(
     Ok(r)
 }
 
+/// The absolute path to look up in the policy for `path`, which is relative to
+/// the root being labeled. Label lookups match paths textually, so a `.`
+/// component must not get through: `/./boot` matches only the `/.*` catch-all
+/// (`default_t`), not the rules for `/boot`.
+fn label_lookup_path(path: &Utf8Path) -> Utf8PathBuf {
+    let mut abs = Utf8PathBuf::from("/");
+    abs.extend(path.components().filter(|c| *c != Utf8Component::CurDir));
+    abs
+}
+
 /// Given the policy, relabel the target file or directory.
 /// Optionally, an override for the path can be provided
 /// to set the label as if the target has that filename.
@@ -499,7 +509,7 @@ pub(crate) fn relabel(
     assert!(!path.starts_with("/"));
     let as_path = as_path
         .map(Cow::Borrowed)
-        .unwrap_or_else(|| Utf8Path::new("/").join(path).into());
+        .unwrap_or_else(|| label_lookup_path(path).into());
     let label = require_label(policy, &as_path, metadata.mode())?;
     tracing::trace!("Setting label for {path} to {label}");
     set_security_selinux_path(root, &path, label.as_bytes())
@@ -590,9 +600,9 @@ pub(crate) fn ensure_dir_labeled_recurse(
     // When SELinux is unavailable to this process, retain the conservative
     // xattr-presence behavior in `has_security_selinux_inner`.
     let unlabeled_type = UnlabeledType::query()?;
-    // Juggle the cap-std requirement for relative paths vs the libselinux
-    // requirement for absolute paths by special casing the empty string "" as "."
-    // just for the initial directory enumeration.
+    // cap-std can't open the empty path, so the starting directory is opened
+    // as "." when the path is empty. The walk's paths are based on `path`
+    // itself, so they never start with "./".
     let path_for_read = if path.as_str().is_empty() {
         Utf8Path::new(".")
     } else {
@@ -613,7 +623,7 @@ pub(crate) fn ensure_dir_labeled_recurse(
     let config = WalkConfiguration::default()
         .noxdev()
         .skip_mountpoints()
-        .path_base(path_for_read.as_std_path());
+        .path_base(path.as_std_path());
 
     root.open_dir(path_for_read)?
         .walk::<_, anyhow::Error>(&config, |component| {
@@ -685,7 +695,7 @@ pub(crate) fn ensure_dir_labeled(
         .map(|policy| {
             let as_path = as_path
                 .map(Cow::Borrowed)
-                .unwrap_or_else(|| Utf8Path::new("/").join(destname).into());
+                .unwrap_or_else(|| label_lookup_path(destname).into());
             require_label(policy, &as_path, libc::S_IFDIR | mode.as_raw_mode())
         })
         .transpose()
@@ -725,7 +735,7 @@ where
     let destname = destname.as_ref();
     let label = policy
         .map(|policy| {
-            let abs_destname = Utf8Path::new("/").join(destname);
+            let abs_destname = label_lookup_path(destname);
             require_label(policy, &abs_destname, libc::S_IFREG | mode.as_raw_mode())
         })
         .transpose()?;
@@ -762,6 +772,23 @@ mod tests {
         }
         let found: &[(&[u8], &[u8])] = &[(b"foo", b"bar"), (SELINUX_XATTR, b"foo_t")];
         assert!(xattrs_have_selinux(&Variant::from(found)));
+    }
+
+    #[test]
+    fn test_label_lookup_path() {
+        let cases = [
+            ("", "/"),
+            (".", "/"),
+            ("./", "/"),
+            ("boot", "/boot"),
+            ("./boot", "/boot"),
+            ("./boot/grub2/grub.cfg", "/boot/grub2/grub.cfg"),
+            ("ostree/bootc", "/ostree/bootc"),
+            ("./.bootc-aleph.json", "/.bootc-aleph.json"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(label_lookup_path(path.into()), expected, "{path:?}");
+        }
     }
 
     #[test]
